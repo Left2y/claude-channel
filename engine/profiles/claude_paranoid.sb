@@ -1,0 +1,152 @@
+;
+; claude_paranoid.sb —— 原版 `claude_code_ide.sb` 的一比一移植
+;
+; 来源: /Applications/Claude 专属通道.app/Contents/Resources/Payload/claude_code_ide.sb.tmpl
+; 改动只有两处（都在下面标了 [FIX]），其余条款、顺序、粒度保持一致。
+;
+; 代价：只认 ~/ClaudeWorkspace + 当前工程目录，$HOME 其余全封、/Applications 只留三个、
+;      外网只能走 10808 和若干 dev 端口、没有内网。想日常干活用 daily / strict。
+;
+; 用法:
+;   sandbox-exec -D HOME_DIR=… -D PROJECT_DIR=… -D PROJECT_P1=… -D PROJECT_P2=… -D PROJECT_P3=… \
+;                -D EXT_BIN_DIR=… -D IDE_PORT=10808 -f claude_paranoid.sb -- claude
+;
+(version 1)
+(allow default)
+
+;; 1. 阻断 AppleEvents、跨进程窥探、ioreg/system_profiler 与网络枚举 CLI
+(deny appleevent-send)
+(deny process-info* (target others))
+(deny process-exec
+  (literal "/usr/sbin/ioreg")
+  (literal "/usr/sbin/system_profiler")
+  (literal "/usr/sbin/scutil")
+  (literal "/sbin/ifconfig")
+  (literal "/usr/sbin/networksetup")
+  (literal "/usr/sbin/ipconfig")
+  (literal "/usr/sbin/netstat")
+  (literal "/usr/sbin/arp")
+  (literal "/usr/sbin/ndp")
+  (literal "/sbin/route")
+  (literal "/usr/sbin/systemsetup"))
+
+;; 1b. 封死 C 层 IOKit / NVRAM / sysctl 硬件唯一标识（UUID / 序列号 / MLB / MAC / ECID）
+(deny nvram*)
+(deny iokit-get-properties
+  (iokit-property "IOPlatformUUID")
+  (iokit-property "IOPlatformSerialNumber")
+  (iokit-property "serial-number")
+  (iokit-property "board-id")
+  (iokit-property "MLB")
+  (iokit-property "ROM")
+  (iokit-property "IOMACAddress")
+  (iokit-property "UniqueChipID"))
+(deny sysctl-read
+  (sysctl-name "kern.uuid")
+  (sysctl-name "kern.bootuuid")
+  (sysctl-name "hw.serialno"))
+
+;; 2. 物理定位与 Wi-Fi BSSID 扫描，在 Mach IPC 层拦
+(deny mach-lookup
+  (global-name-prefix "com.apple.locationd")
+  (global-name-prefix "com.apple.CoreLocation")
+  (global-name-prefix "com.apple.airportd")
+  (global-name-prefix "com.apple.wifi"))
+
+;; 3. CFPreferences / NSUserDefaults 只留 Claude 域（藏全局 zh-Hans-CN、中文输入法、微信/v2rayN 偏好域）
+(deny user-preference-read user-preference-write)
+(allow user-preference-read user-preference-write
+  (preference-domain "com.anthropic.claudefordesktop"))
+
+;; 4. 出网只白名单 localhost:10808、IDE WebSocket 端口、常用 dev 端口
+(deny network-outbound (remote ip "*:*"))
+(allow network-outbound
+  (remote tcp "localhost:10808")
+  (remote udp "localhost:10808")
+  (remote tcp (string-append "localhost:" (param "IDE_PORT")))
+  (remote tcp "localhost:3000")
+  (remote tcp "localhost:3001")
+  (remote tcp "localhost:4000")
+  (remote tcp "localhost:4200")
+  (remote tcp "localhost:5000")
+  (remote tcp "localhost:5173")
+  (remote tcp "localhost:5174")
+  (remote tcp "localhost:8000")
+  (remote tcp "localhost:8080")
+  (remote tcp "localhost:8443")
+  (remote tcp "localhost:5432")
+  (remote tcp "localhost:6379")
+  (remote tcp "localhost:27017")
+  ;; [FIX 1] 原版漏了 mDNSResponder，导致沙盒里 getaddrinfo 全挂。
+  ;;         补这条后 DNS 可用，且不额外放开任何 IP 出网。
+  (remote unix-socket (literal "/private/var/run/mDNSResponder")))
+
+;; [mihomo 版补丁] 原版白名单假设 claude 是 native installer 布局（~/.local/share/claude/versions）；
+;; 本机是 npm 全局安装，二进制和依赖都在 /opt/homebrew 下，只补只读路径，不放宽任何封禁项。
+(allow file-read*
+  (subpath "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code")
+  (subpath "/opt/homebrew/opt")
+  (subpath "/opt/homebrew/bin")
+  (subpath "/opt/homebrew/lib"))
+(allow file-read* file-write*
+  (subpath "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code"))
+
+;; 5. /Applications 全隐，只留 Claude / Chrome / Xcode
+(deny file-read* file-write* (subpath "/Applications"))
+(allow file-read-metadata (literal "/Applications"))
+(allow file-read*
+  (subpath "/Applications/Claude.app")
+  (subpath "/Applications/Google Chrome.app")
+  (subpath "/Applications/Xcode.app"))
+
+;; 6. 系统级网络/代理/Wi-Fi 配置与 /Library/Application Support 全封
+(deny file-read*
+  (subpath "/Library/Preferences/SystemConfiguration")
+  (subpath "/Library/Application Support"))
+
+;; 7. $HOME 零信任：默认全封，再逐个白名单
+(deny file-read* file-write* (subpath (param "HOME_DIR")))
+(allow file-read-metadata
+  (literal "/Users")
+  (literal (param "HOME_DIR"))
+  (literal (string-append (param "HOME_DIR") "/.local"))
+  (literal (string-append (param "HOME_DIR") "/.local/bin"))
+  (literal (string-append (param "HOME_DIR") "/.local/share"))
+  (literal (string-append (param "HOME_DIR") "/.local/share/claude-ip-guard"))
+  (literal (string-append (param "HOME_DIR") "/.local/state"))
+  (literal (string-append (param "HOME_DIR") "/Library"))
+  (literal (string-append (param "HOME_DIR") "/Library/Application Support"))
+  (literal (string-append (param "HOME_DIR") "/Library/Caches"))
+  (literal (string-append (param "HOME_DIR") "/Library/Logs"))
+  (literal (string-append (param "HOME_DIR") "/Library/Preferences"))
+  (literal (string-append (param "HOME_DIR") "/Library/Keychains"))
+  (literal (param "PROJECT_P1"))
+  (literal (param "PROJECT_P2"))
+  (literal (param "PROJECT_P3"))
+  (literal (param "EXT_P1"))
+  (literal (param "EXT_P2"))
+  (literal (param "EXT_P3")))
+(allow file-read*
+  (subpath (string-append (param "HOME_DIR") "/.local/bin"))
+  (subpath (string-append (param "HOME_DIR") "/.local/share/claude"))
+  (literal (string-append (param "HOME_DIR") "/.local/share/claude-ip-guard/claude_cli_sandbox.sh"))
+  (subpath (string-append (param "HOME_DIR") "/.local/share/uv"))
+  (subpath (string-append (param "HOME_DIR") "/.cargo"))
+  (subpath (string-append (param "HOME_DIR") "/.rustup"))
+  (subpath (string-append (param "HOME_DIR") "/.nvm"))
+  (subpath (string-append (param "HOME_DIR") "/.bun"))
+  (subpath (string-append (param "HOME_DIR") "/.pyenv"))
+  (subpath (string-append (param "HOME_DIR") "/Library/Keychains"))
+  (subpath (param "EXT_BIN_DIR")))
+(allow file-read* file-write*
+  (subpath (string-append (param "HOME_DIR") "/ClaudeWorkspace"))
+  (subpath (param "PROJECT_DIR"))
+  (subpath (string-append (param "HOME_DIR") "/.claude"))
+  (regex #"^/Users/[^/]+/\.claude\.json(\..+)?$")
+  (subpath (string-append (param "HOME_DIR") "/.local/state/claude"))
+  (subpath (string-append (param "HOME_DIR") "/.npm"))
+  (subpath (string-append (param "HOME_DIR") "/Library/Caches/ms-playwright"))
+  (subpath (string-append (param "HOME_DIR") "/Library/Caches/pip"))
+  (subpath (string-append (param "HOME_DIR") "/Library/Application Support/Claude"))
+  (subpath (string-append (param "HOME_DIR") "/Library/Logs/Claude"))
+  (literal (string-append (param "HOME_DIR") "/Library/Preferences/com.anthropic.claudefordesktop.plist")))

@@ -1,0 +1,6 @@
+build/
+outputs/*.dmg
+__pycache__/
+*.pyc
+.DS_Store
+icon/

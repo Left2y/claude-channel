@@ -1,0 +1,45 @@
+;
+; claude_daily.sb —— 「零打扰」档
+;
+; 只抄原版 app 里真正有用的三条：硬件指纹、定位/Wi-Fi、NVRAM。
+; 不碰文件系统、不碰网络，所以日常在 ~/Documents 里干活完全不受影响。
+;
+; 用法:
+;   sandbox-exec -D HOME_DIR="$HOME" -f claude_daily.sb -- claude
+;
+(version 1)
+(allow default)
+
+; ── 1. 硬件唯一标识 ────────────────────────────────────────────────
+; 主板 UUID / 序列号 / 机型 / MLB / MAC / ECID 是跨重装、跨账号都稳的指纹。
+; 任何被 agent 执行到的命令（包括提示注入带进来的）都拿不到。
+(deny iokit-get-properties
+  (iokit-property "IOPlatformUUID")
+  (iokit-property "IOPlatformSerialNumber")
+  (iokit-property "serial-number")
+  (iokit-property "board-id")
+  (iokit-property "MLB")
+  (iokit-property "ROM")
+  (iokit-property "IOMACAddress")
+  (iokit-property "UniqueChipID"))
+
+(deny sysctl-read
+  (sysctl-name "kern.uuid")
+  (sysctl-name "kern.bootuuid")
+  (sysctl-name "hw.serialno"))
+
+(deny nvram*)
+
+; ── 2. 定位与 Wi-Fi 扫描 ──────────────────────────────────────────
+; com.apple.locationd / CoreLocation = 系统定位；
+; com.apple.airportd / com.apple.wifi = 扫周围 AP 的 BSSID，是极强的位置信号。
+(deny mach-lookup
+  (global-name-prefix "com.apple.locationd")
+  (global-name-prefix "com.apple.CoreLocation")
+  (global-name-prefix "com.apple.airportd")
+  (global-name-prefix "com.apple.wifi"))
+
+; ── 3. 内部空间顺手挡一下 ────────────────────────────────────────
+; 不需要发送 AppleEvent、不需要窥探别人的进程信息。
+(deny appleevent-send)
+(deny process-info* (target others))

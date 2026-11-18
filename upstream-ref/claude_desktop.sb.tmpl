@@ -1,0 +1,116 @@
+(version 1)
+(allow default)
+
+;; 1. Block AppleEvents, cross-process inspection, hardware UUID (ioreg/system_profiler), and local VPN/interface CLI probes
+(deny appleevent-send)
+(deny process-info* (target others))
+(deny process-exec
+  (literal "/usr/sbin/ioreg")
+  (literal "/usr/sbin/system_profiler")
+  (literal "/usr/sbin/scutil")
+  (literal "/sbin/ifconfig")
+  (literal "/usr/sbin/networksetup")
+  (literal "/usr/sbin/ipconfig")
+  (literal "/usr/sbin/netstat")
+  (literal "/usr/sbin/arp")
+  (literal "/usr/sbin/ndp")
+  (literal "/sbin/route")
+  (literal "/usr/sbin/systemsetup"))
+
+;; 1b. Block C-level IOKit, NVRAM & sysctl unique hardware identifiers (UUID / Serial / MLB / MAC / ECID)
+(deny nvram*)
+(deny iokit-get-properties
+  (iokit-property "IOPlatformUUID")
+  (iokit-property "IOPlatformSerialNumber")
+  (iokit-property "serial-number")
+  (iokit-property "board-id")
+  (iokit-property "MLB")
+  (iokit-property "ROM")
+  (iokit-property "IOMACAddress")
+  (iokit-property "UniqueChipID"))
+(deny sysctl-read
+  (sysctl-name "kern.uuid")
+  (sysctl-name "kern.bootuuid")
+  (sysctl-name "hw.serialno"))
+
+;; 2. Block physical geolocation & Wi-Fi BSSID scanning at XNU Mach IPC layer
+(deny mach-lookup
+  (global-name-prefix "com.apple.locationd")
+  (global-name-prefix "com.apple.CoreLocation")
+  (global-name-prefix "com.apple.airportd")
+  (global-name-prefix "com.apple.wifi"))
+
+;; 3. Isolate CFPreferences / NSUserDefaults strictly to Claude's own US-English domain
+;;    (Hides global zh-Hans-CN locale, 2dust.v2rayN, ClashX, WeChat, QQ preference domains)
+(deny user-preference-read user-preference-write)
+(allow user-preference-read user-preference-write
+  (preference-domain "com.anthropic.claudefordesktop")
+  (preference-domain "com.anthropic.claudefordesktop.ShipIt"))
+
+;; 4. Whitelist ONLY localhost:10808 (dedicated v2rayN residential tunnel) + standard local dev ports.
+;;    Kernel-blocks ALL direct external IPs AND ALL third-party proxy ports (Clash 7890, Surge 6152, SSR 1080, etc.)!
+(deny network-outbound (remote ip "*:*"))
+(allow network-outbound
+  (remote tcp "localhost:10808")
+  (remote udp "localhost:10808")
+  (remote tcp "localhost:3000")
+  (remote tcp "localhost:3001")
+  (remote tcp "localhost:4000")
+  (remote tcp "localhost:5173")
+  (remote tcp "localhost:5174")
+  (remote tcp "localhost:8000")
+  (remote tcp "localhost:8080"))
+
+;; 5. Hide all installed /Applications (WeChat, QQ, v2rayN, Clash, etc.) — allow ONLY Claude.app, Chrome binary & Xcode dev tools
+(deny file-read* file-write* (subpath "/Applications"))
+(allow file-read-metadata (literal "/Applications"))
+(allow file-read*
+  (subpath "/Applications/Claude.app")
+  (subpath "/Applications/Google Chrome.app")
+  (subpath "/Applications/Xcode.app"))
+
+;; 6. Hide system-wide network/proxy/Wi-Fi configuration & system-wide app support
+(deny file-read*
+  (subpath "/Library/Preferences/SystemConfiguration")
+  (subpath "/Library/Application Support"))
+
+;; 7. Strict ZERO-TRUST whitelist on __USER_HOME__: deny EVERYTHING in $HOME by default!
+(deny file-read* file-write* (subpath "__USER_HOME__"))
+(allow file-read-metadata
+  (literal "/Users")
+  (literal "__USER_HOME__")
+  (literal "__USER_HOME__/.local")
+  (literal "__USER_HOME__/.local/bin")
+  (literal "__USER_HOME__/.local/share")
+  (literal "__USER_HOME__/.local/share/claude-ip-guard")
+  (literal "__USER_HOME__/.local/state")
+  (literal "__USER_HOME__/Library")
+  (literal "__USER_HOME__/Library/Application Support")
+  (literal "__USER_HOME__/Library/Caches")
+  (literal "__USER_HOME__/Library/Logs")
+  (literal "__USER_HOME__/Library/Preferences")
+  (literal "__USER_HOME__/Library/Keychains")
+  (literal "__USER_HOME__/Library/HTTPStorages")
+  (literal "__USER_HOME__/Library/WebKit")
+  (literal "__USER_HOME__/Library/Saved Application State"))
+(allow file-read*
+  (subpath "__USER_HOME__/.local/bin")
+  (subpath "__USER_HOME__/.local/share/claude")
+  (literal "__USER_HOME__/.local/share/claude-ip-guard/claude_cli_sandbox.sh")
+  (subpath "__USER_HOME__/.local/share/uv")
+  (subpath "__USER_HOME__/Library/Keychains")
+  (subpath "__USER_HOME__/Library/Application Support/Claude-3p"))
+(allow file-read* file-write*
+  (subpath "__USER_HOME__/ClaudeWorkspace")
+  (subpath "__USER_HOME__/.claude")
+  (regex #"^__USER_HOME_REGEX__/\.claude\.json(\..+)?$")
+  (subpath "__USER_HOME__/.local/state/claude")
+  (subpath "__USER_HOME__/Library/Application Support/Claude")
+  (subpath "__USER_HOME__/Library/Logs/Claude")
+  (subpath "__USER_HOME__/Library/Caches/ms-playwright")
+  (subpath "__USER_HOME__/Library/Caches/com.anthropic.claudefordesktop")
+  (subpath "__USER_HOME__/Library/Caches/com.anthropic.claudefordesktop.ShipIt")
+  (subpath "__USER_HOME__/Library/HTTPStorages/com.anthropic.claudefordesktop")
+  (subpath "__USER_HOME__/Library/WebKit/com.anthropic.claudefordesktop")
+  (subpath "__USER_HOME__/Library/Saved Application State/com.anthropic.claudefordesktop.savedState")
+  (literal "__USER_HOME__/Library/Preferences/com.anthropic.claudefordesktop.plist"))

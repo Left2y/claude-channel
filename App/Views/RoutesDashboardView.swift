@@ -8,6 +8,7 @@ struct RoutesDashboardView: View {
         case all = "全部"
         case hit = "已命中"
         case bad = "异常"
+        case pending = "待核验"
         case core = "核心"
         case telemetry = "遥测"
         var id: String { rawValue }
@@ -28,7 +29,9 @@ struct RoutesDashboardView: View {
     private var report: RouteReport? { store.routeReport }
     private var watching: Bool { report?.watching == true }
     private var items: [RouteItem] { report?.items ?? [] }
-    private var totalDomains: Int { report?.total ?? items.count }
+    private var checkedDomains: Int { items.lazy.filter { $0.status != .info }.count }
+    private var confirmedDomains: Int { items.lazy.filter { $0.status == .pass }.count }
+    private var pendingDomains: Int { items.lazy.filter { $0.status == .pending }.count }
     private var badDomains: Int { report?.bad ?? 0 }
     private var totalHits: Int { report?.totalHits ?? items.reduce(0) { $0 + $1.hits } }
     private var passHits: Int { report?.passHits ?? 0 }
@@ -58,7 +61,8 @@ struct RoutesDashboardView: View {
         switch filter {
         case .all: break
         case .hit: res = res.filter { $0.hits > 0 }
-        case .bad: res = res.filter { !$0.ok }
+        case .bad: res = res.filter { $0.status == .fail }
+        case .pending: res = res.filter { $0.status == .pending }
         case .core: res = res.filter { $0.kind == "Core" }
         case .telemetry: res = res.filter { $0.kind == "Telemetry" }
         }
@@ -68,7 +72,7 @@ struct RoutesDashboardView: View {
         }
         if sortByHits {
             res.sort {
-                if $0.ok != $1.ok { return !$0.ok }
+                if $0.status != $1.status { return $0.status.sortOrder < $1.status.sortOrder }
                 if $0.hits != $1.hits { return $0.hits > $1.hits }
                 return $0.domain < $1.domain
             }
@@ -172,15 +176,16 @@ struct RoutesDashboardView: View {
     private var kpiRow: some View {
         let passPct = totalHits > 0 ? Int(round(Double(passHits) / Double(totalHits) * 100)) : 0
         let rejPct = totalHits > 0 ? max(0, 100 - passPct) : 0
-        let okCount = max(0, totalDomains - badDomains)
-        let okRatio = totalDomains > 0 ? Double(okCount) / Double(totalDomains) : 1.0
+        let okRatio = checkedDomains > 0 ? Double(confirmedDomains) / Double(checkedDomains) : 0
+        let review = [badDomains > 0 ? "\(badDomains) 异常" : nil,
+                      pendingDomains > 0 ? "\(pendingDomains) 待核验" : nil].compactMap { $0 }
 
         return HStack(spacing: 10) {
             kpiCard(
-                title: "路由合规度",
-                value: totalDomains > 0 ? "\(okCount)/\(totalDomains)" : "—",
-                sub: badDomains == 0 ? "全部符合预期" : "\(badDomains) 个域名异常",
-                color: badDomains == 0 ? Brand.green : Brand.red,
+                title: "HTTPS 路由合规度",
+                value: checkedDomains > 0 ? "\(confirmedDomains)/\(checkedDomains)" : "—",
+                sub: checkedDomains == 0 ? "等待规则数据" : (review.isEmpty ? "已检查项符合预期" : review.joined(separator: " · ")),
+                color: badDomains > 0 ? Brand.red : (pendingDomains > 0 ? Brand.orange : Brand.green),
                 ratio: okRatio
             )
             kpiCard(
@@ -480,14 +485,21 @@ struct RoutesDashboardView: View {
     private func domainRow(_ r: RouteItem) -> some View {
         let barColor: Color = r.kind == "Telemetry" ? Brand.orange : Brand.green
         let ratio = r.hits > 0 ? max(0.06, Double(r.hits) / Double(maxRouteHits)) : 0
-        let targetColor: Color = r.target.upper().hasPrefix("REJECT")
-            ? Brand.orange
-            : (r.ok ? Brand.green : Brand.red)
+        let statusStyle: (icon: String, color: Color, label: String)
+        switch r.status {
+        case .pass: statusStyle = ("checkmark.circle.fill", Brand.green, "符合预期")
+        case .fail: statusStyle = ("xmark.circle.fill", Brand.red, "目标与预期不同")
+        case .pending: statusStyle = ("questionmark.circle.fill", Brand.orange, "待核验")
+        case .info: statusStyle = ("info.circle.fill", Brand.blue, "仅观察")
+        }
+        let targetColor = r.status == .pass && r.target?.uppercased().hasPrefix("REJECT") == true
+            ? Brand.orange : statusStyle.color
 
         return HStack(spacing: 8) {
-            Image(systemName: r.expect == "Info" ? "info.circle.fill" : (r.ok ? "checkmark.circle.fill" : "xmark.circle.fill"))
+            Image(systemName: statusStyle.icon)
                 .font(.system(size: 11.5))
-                .foregroundColor(r.expect == "Info" ? Brand.blue : (r.ok ? Brand.green : Brand.red))
+                .foregroundColor(statusStyle.color)
+                .accessibilityLabel(statusStyle.label)
                 .frame(width: 14)
 
             Text(r.domain)
@@ -503,7 +515,7 @@ struct RoutesDashboardView: View {
                 .foregroundColor(.secondary)
                 .frame(width: 42)
 
-            Text(r.target)
+            Text(r.target ?? statusStyle.label)
                 .font(.system(size: 10.5, weight: .medium))
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
@@ -535,7 +547,7 @@ struct RoutesDashboardView: View {
                 .foregroundColor(.secondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .help(r.rule)
+                .help(r.status == .fail ? "\(r.rule) · 预期 \(r.expect)" : r.rule)
         }
         .padding(.vertical, 5)
     }
@@ -548,8 +560,4 @@ struct RoutesDashboardView: View {
         default: return "遥测"
         }
     }
-}
-
-private extension String {
-    func upper() -> String { uppercased() }
 }

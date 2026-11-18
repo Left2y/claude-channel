@@ -1032,8 +1032,8 @@ def collect_checks(cfg):
         rules = _rules_list(cfg)
         missing = []
         for host in TELEMETRY_DOMAINS:
-            rule = _match_rule(host, rules)
-            if not rule or not rule.get("proxy", "").upper().startswith("REJECT"):
+            target, _ = _audit_https_route(host, rules)
+            if not target or not target.upper().startswith("REJECT"):
                 missing.append(host)
         if missing:
             add("telemetry", "遥测与指纹上报阻断", "warn", "未确认已阻断：" + "、".join(missing))
@@ -1368,7 +1368,7 @@ CLAUDE_DOMAINS = [
     ("datadoghq.com", "Telemetry"), ("browser-intake-us5-datadoghq.com", "Telemetry"),
     ("cdn.usefathom.com", "Telemetry"), ("www.googletagmanager.com", "Telemetry"),
 ]
-EXPECT = {"Core": "Claude", "CDN": "Claude", "Verify": "Claude", "Telemetry": "REJECT"}
+AUDIT_PORT = 443
 # 按域名长度降序匹配，避免 anthropic.com / datadoghq.com 吞噬子域名计数
 CLAUDE_DOMAINS_SORTED = sorted(CLAUDE_DOMAINS, key=lambda item: len(item[0]), reverse=True)
 # 通用 CDN / GTM 这类共享服务：只展示不判定，避免误报
@@ -1413,26 +1413,43 @@ def _rules_list(cfg):
     return d.get("rules") or []
 
 
-def _match_rule(host, rules):
-    """Return a provable first match, or None if earlier rules need the core to decide."""
-    h = host.lower()
-    for r in rules:
-        if (r.get("extra") or {}).get("disabled"):
+def _audit_https_route(host, rules):
+    """Find a provable target for HTTPS, preserving higher-priority possible matches."""
+    host = host.lower()
+    possible = {}
+    for rule in rules:
+        if (rule.get("extra") or {}).get("disabled"):
             continue
-        t = (r.get("type") or "").lower()
-        p = r.get("payload") or ""
-        pl = p.lower()
-        if t == "domain" and h == pl:
-            return r
-        if t == "domainsuffix" and (h == pl or h.endswith("." + pl)):
-            return r
-        if t == "domainkeyword" and pl and pl in h:
-            return r
-        if t not in {"domain", "domainsuffix", "domainkeyword", "match"}:
-            return None
-        if t == "match":
-            return r
-    return None
+        kind = (rule.get("type") or "").lower()
+        payload = rule.get("payload") or ""
+        value = payload.lower()
+        target = rule.get("proxy")
+        label = f"{rule.get('type')}({payload})" if payload else str(rule.get("type"))
+        if kind == "domain":
+            matches = host == value
+        elif kind == "domainsuffix":
+            matches = host == value or host.endswith("." + value)
+        elif kind == "domainkeyword":
+            matches = bool(value) and value in host
+        elif kind == "dstport" and value.isascii() and value.isdecimal():
+            matches = int(value) == AUDIT_PORT
+        elif kind == "match":
+            matches = True
+        else:
+            possible.setdefault(target, label)
+            continue
+        if not matches:
+            continue
+        if not target or any(candidate != target for candidate in possible):
+            conflicts = [earlier for candidate, earlier in possible.items() if candidate != target]
+            detail = f"先于 {label}：{'、'.join(conflicts)}" if conflicts else f"{label} 缺少目标"
+            return None, detail
+        if possible:
+            return target, f"{label}（前置候选同目标）"
+        return target, label
+    if possible:
+        return None, f"依赖运行时匹配：{'、'.join(possible.values())}"
+    return None, "无可确认的匹配规则"
 
 
 def audit_routes(cfg, with_hits=True):
@@ -1445,21 +1462,18 @@ def audit_routes(cfg, with_hits=True):
             hits = {}
     items = []
     for host, cls in CLAUDE_DOMAINS:
-        r = _match_rule(host, rules)
-        rule_txt = f"{r.get('type')}({r.get('payload')})" if r else "无匹配"
-        target = (r or {}).get("proxy") or "MATCH?"
-        exp = EXPECT[cls]
+        target, rule_txt = _audit_https_route(host, rules)
+        exp = "REJECT" if cls == "Telemetry" else cfg["group"]
         if host in INFO_ONLY:
-            ok = True
-            exp = "Info"
-        elif exp == "REJECT":
-            ok = target.upper().startswith("REJECT")
+            status, exp = "info", "Info"
+        elif target is None:
+            status = "pending"
         else:
-            exp = cfg["group"]
-            ok = bool(r) and target == exp
+            compliant = target.upper().startswith("REJECT") if cls == "Telemetry" else target == exp
+            status = "pass" if compliant else "fail"
         items.append({
             "domain": host, "class": cls, "expect": exp,
-            "rule": rule_txt, "target": target, "ok": ok,
+            "rule": rule_txt, "target": target, "status": status,
             "hits": hits.get(host, 0),
         })
     return items
@@ -1532,7 +1546,8 @@ def cmd_routes(cfg, as_json=False, watch=False, stop=False, start=False, reset=F
         return _watch_routes(cfg)
 
     items = audit_routes(cfg)
-    bad = [i for i in items if not i["ok"] and i["expect"] != "Info"]
+    bad = [item for item in items if item["status"] == "fail"]
+    pending = sum(item["status"] == "pending" for item in items)
     wpid = routes_watch_running()
     raw_hits = _load_route_hits()
     rc = raw_hits.get("rules") or {}
@@ -1584,7 +1599,7 @@ def cmd_routes(cfg, as_json=False, watch=False, stop=False, start=False, reset=F
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0 if not bad else 1
 
-    print(f"Claude 域名路由审计（{len(items)} 个，期望 {cfg['group']} 组 / 遥测 REJECT）"
+    print(f"Claude 域名 HTTPS 路由审计（{len(items)} 个，期望 {cfg['group']} 组 / 遥测 REJECT）"
           f"  计数：{'运行中 pid ' + str(wpid) if wpid else '未开启（routes --start）'}")
     print("-" * 78)
     cur = None
@@ -1593,20 +1608,24 @@ def cmd_routes(cfg, as_json=False, watch=False, stop=False, start=False, reset=F
         if i["class"] != cur:
             cur = i["class"]
             print(f"\n[{label[cur]}]")
-        mark = "✓" if i["ok"] else "✗"
+        mark = {"pass": "✓", "fail": "✗", "pending": "?", "info": "·"}[i["status"]]
         h = f"{i['hits']:>6} 次" if i["hits"] else "      —"
-        print(f" {mark} {i['domain']:<38} {i['target']:<12} {h}  ← {i['rule']}")
+        target = i["target"] or ("仅观察" if i["status"] == "info" else "待核验")
+        print(f" {mark} {i['domain']:<38} {target:<12} {h}  ← {i['rule']}")
     if rc:
         print("\n[规则命中分布]")
         for k, v in sorted(rc.items(), key=lambda x: -x[1])[:10]:
             print(f"   {v:>7} 次  {k}")
     print()
+    if pending:
+        print(f"{pending} 个域名待核验，请查看上方规则详情")
     if bad:
         print(f"⚠️ {len(bad)} 个域名路由不符合预期：")
         for i in bad:
             print(f"   · {i['domain']} → {i['target']}（期望 {i['expect']}），命中 {i['rule']}")
         return 1
-    print("全部符合预期")
+    if not pending:
+        print("已检查的域名均符合预期")
     return 0
 
 

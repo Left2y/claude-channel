@@ -198,18 +198,31 @@ struct NodeList: Decodable {
     var error: String?
 }
 
+enum RouteAuditStatus: String, Decodable {
+    case pass, fail, pending, info
+
+    var sortOrder: Int {
+        switch self {
+        case .fail: return 0
+        case .pending: return 1
+        case .pass: return 2
+        case .info: return 3
+        }
+    }
+}
+
 struct RouteItem: Decodable, Identifiable {
     var domain: String
     var kind: String
     var expect: String
     var rule: String
-    var target: String
-    var ok: Bool
+    var target: String?
+    var status: RouteAuditStatus
     var hits: Int
     var id: String { domain }
 
     enum CodingKeys: String, CodingKey {
-        case domain, expect, rule, target, ok, hits
+        case domain, expect, rule, target, status, hits
         case kind = "class"
     }
 }

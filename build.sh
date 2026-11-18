@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 
 APP_NAME="Claude 专属通道"
 BUNDLE_ID="app.alma.claude-channel-1to1"
-VERSION="3.1"
+VERSION="3.1.1"
 BUILD="build"
 APP="$BUILD/$APP_NAME.app"
 DMG_NAME="Claude专属通道-v${VERSION}-mihomo.dmg"
@@ -49,7 +49,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
-  <key>CFBundleVersion</key><string>310</string>
+  <key>CFBundleVersion</key><string>311</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
   <key>NSHighResolutionCapable</key><true/>
@@ -68,7 +68,7 @@ STAGE="$BUILD/dmg"; mkdir -p "$STAGE"
 cp -R "$APP" "$STAGE/"
 ln -s /Applications "$STAGE/Applications"
 cat > "$STAGE/使用说明.txt" <<'TXT'
-Claude 专属通道 v3.1（mihomo 版）
+Claude 专属通道 v3.1.1（mihomo 版）
 =================================
 
 适用 Apple Silicon Mac，macOS 13 或更新版本。需要可用的 /usr/bin/python3。

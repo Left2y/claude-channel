@@ -49,8 +49,8 @@ for _cand in reversed(_ENGINE_CANDIDATES):
 import channel as core  # noqa: E402  mihomo 引擎（核验 / 组状态 / 状态文件）
 
 # ── 目录（原版用 ~/.local/share/claude-ip-guard，这里与 channel.py 合并）──────
-GUARD_DIR = os.path.expanduser("~/.local/share/claude-channel")
-CFG_PATH = os.path.expanduser("~/.config/alma/claude-channel/config.json")
+GUARD_DIR = core.GUARD_DIR
+CFG_PATH = core.CFG_PATH
 ORIGINALS_DIR = os.path.join(GUARD_DIR, "originals")
 LOCK_FLAG = os.path.join(GUARD_DIR, "lock.flag")
 DRY_RUN = os.environ.get("CLAUDE_GUARD_DRYRUN") == "1"
@@ -87,21 +87,9 @@ def _patch_paths():
     up.XRAY_API_PORT = 10808
 
 
-# ── 2. 配置读写（bound_node 是原版「唯一放行住宅节点」的等价物）──────────────
+# ── 2. Shared connection settings ─────────────────────────────────────────────
 def read_cfg():
-    try:
-        with open(CFG_PATH, "r", encoding="utf-8") as f:
-            return json.load(f) or {}
-    except Exception:
-        return {}
-
-
-def write_cfg(cfg):
-    tmp = CFG_PATH + ".tmp"
-    os.makedirs(os.path.dirname(CFG_PATH), exist_ok=True)
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, CFG_PATH)
+    return core.load_cfg()
 
 
 def sync_wrapper_config(cfg):
@@ -123,35 +111,20 @@ def sync_wrapper_config(cfg):
 
 # ── 3. 六个数据源接缝 ──────────────────────────────────────────────────────
 def get_allowed_residential_ip():
-    """原版：读 v2rayN sqlite 里绑定的住宅 IP。这里：读 bound_node。"""
-    cfg = read_cfg()
-    node = str(cfg.get("bound_node") or "").strip()
-    if node:
-        return node
-    # 首次运行：自动绑定当前节点，避免「没绑定=锁死=杀会话」这种惊吓
-    try:
-        cur = core.group_now(core.load_cfg())
-    except Exception:
-        cur = ""
-    if cur:
-        cfg["bound_node"] = cur
-        write_cfg(cfg)
-        up.log(f"BOOTSTRAP: 首次运行，自动绑定当前节点「{cur}」")
-        return cur
-    return ""
+    return str(read_cfg().get("bound_node") or "")
 
 
 def get_active_proxy_outbound_host():
     """原版：读 xray config.json 里 outbound proxy 的 address。这里：mihomo 组当前节点。"""
     try:
-        return core.group_now(core.load_cfg()) or ""
+        return core.selected_node(read_cfg())
     except Exception as e:
         up.log(f"WARN: 读 mihomo 组状态失败: {e}")
         return ""
 
 
 def is_v2rayn_running():
-    """mihomo 常驻由 Clash Party 管；能读到 API 就算活着。"""
+    """Mihomo is managed externally. Its configured controller must respond."""
     try:
         core.api_get(core.load_cfg(), "/version")
         return True
@@ -273,7 +246,6 @@ def _wrap_shipit():
 def apply_seams():
     _patch_paths()
     up._MASK_ORIG = up.mask_ip
-    _write_profile = None  # 沙盒文件由 install 步骤铺好
 
     up.get_allowed_residential_ip = get_allowed_residential_ip
     up.get_active_proxy_outbound_host = get_active_proxy_outbound_host
@@ -295,7 +267,7 @@ def apply_seams():
 
 # ── 6. 主循环（原版是 kqueue 监听 v2rayN 文件；这里盯配置文件，1.5s 兜底轮询）──
 def _watch_targets():
-    return [CFG_PATH, os.path.join(GUARD_DIR, "channel_config.json")]
+    return [CFG_PATH]
 
 
 def _mtimes():

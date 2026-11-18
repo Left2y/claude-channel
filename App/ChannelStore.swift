@@ -128,6 +128,7 @@ final class ChannelStore: ObservableObject {
         didSet { onTabChanged(selectedTab) }
     }
     @Published var status: ChannelStatus?
+    @Published private(set) var setupCurrent: SetupResponse?
     @Published var checks: [CheckItem] = []
     @Published var checksTs: Int?
     @Published var nodes: NodeList?
@@ -234,21 +235,86 @@ final class ChannelStore: ObservableObject {
         Self.callSync(args)
     }
 
-    static func callSync(_ args: [String]) -> CmdResult {
+    private static func makeProcess(_ args: [String]) -> Process {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: Self.python)
         p.arguments = [Self.scriptPath] + args
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = pipe
         var env = ProcessInfo.processInfo.environment
         env["LANG"] = "en_US.UTF-8"
         p.environment = env
         p.currentDirectoryURL = URL(fileURLWithPath: NSHomeDirectory())
+        return p
+    }
+
+    static func callSync(_ args: [String]) -> CmdResult {
+        let p = makeProcess(args)
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
         do { try p.run() } catch { return CmdResult(code: -1, text: error.localizedDescription) }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
         return CmdResult(code: p.terminationStatus, text: String(data: data, encoding: .utf8) ?? "")
+    }
+
+    private static func callSetup(_ action: SetupAction, request: SetupRequest?) -> SetupResponse {
+        let fallback = SetupResponse(ok: false, error: "无法读取配置向导的结果。请重试；如果仍然失败，请确认应用资源完整。")
+        let process = makeProcess(["setup", action.rawValue])
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        let input = request.map { _ in Pipe() }
+        if let input {
+            process.standardInput = input
+        } else {
+            process.standardInput = FileHandle.nullDevice
+        }
+
+        do {
+            let payload = try request.map { try JSONEncoder().encode($0) }
+            if let input {
+                // 进程提前退出时，写入应报告错误而不是向应用发送 SIGPIPE。
+                guard fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else {
+                    return fallback
+                }
+            }
+            try process.run()
+            if let input, let payload {
+                // setup 先读取 JSON 到 EOF，随后才输出结果。凭据只通过这个匿名管道传递。
+                try? input.fileHandleForWriting.write(contentsOf: payload)
+                try? input.fileHandleForWriting.close()
+            }
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            let decoder = JSONDecoder()
+            decoder.keyDecodingStrategy = .convertFromSnakeCase
+            let response = try decoder.decode(SetupResponse.self, from: data)
+            return process.terminationStatus == 0 || !response.ok ? response : fallback
+        } catch {
+            return fallback
+        }
+    }
+
+    func refreshSetupCurrent() {
+        runSetup(.current) { self.setupCurrent = $0 }
+    }
+
+    func runSetup(_ action: SetupAction, request: SetupRequest? = nil, completion: @escaping (SetupResponse) -> Void) {
+        guard !isRunning(action.id) else { return }
+        activeActions.insert(action.id)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let response = Self.callSetup(action, request: request)
+            DispatchQueue.main.async {
+                self.activeActions.remove(action.id)
+                if action == .save {
+                    self.refreshStatus()
+                    self.loadLogs()
+                    self.refreshNodes()
+                    self.refreshSetupCurrent()
+                }
+                completion(response)
+            }
+        }
     }
 
     func decode<T: Decodable>(_ text: String, _ type: T.Type, label: String) -> T? {
@@ -303,6 +369,7 @@ final class ChannelStore: ObservableObject {
     // MARK: - 定时与分栏刷新
 
     private func bootstrap() {
+        refreshSetupCurrent()
         refreshStatus()
         loadLogs()
         refreshChecks(cached: true)

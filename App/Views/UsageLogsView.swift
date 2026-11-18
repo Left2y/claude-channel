@@ -22,7 +22,7 @@ struct UsageLogsView: View {
                     icon: "book.closed.fill",
                     iconTint: Brand.accent,
                     title: "换节点与防漏要点",
-                    badge: ("v3.0", Brand.accent),
+                    badge: appVersionLabel.map { ($0, Brand.accent) },
                     desc: """
                     · 绑定的住宅节点是唯一放行出口；切至非绑定节点时，守护在 1.5 秒内写入 lock.flag 并掐断 10808 通道。
                     · 出口 IP 随动态住宅轮换，判定以「节点名身份 + claude.ai/cdn-cgi/trace 的 loc=US」为准。

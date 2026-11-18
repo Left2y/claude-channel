@@ -3,6 +3,7 @@ import AppKit
 
 struct ContentView: View {
     @StateObject private var store = ChannelStore()
+    @State private var showingSetup = false
 
     private var securityIssuesCount: Int {
         store.checks.filter { $0.state == "warn" || $0.state == "fail" }.count
@@ -35,6 +36,9 @@ struct ContentView: View {
             ToastOverlay(store: store)
         }
         .frame(minWidth: 840, minHeight: 580)
+        .sheet(isPresented: $showingSetup) {
+            SetupWizardView(store: store)
+        }
     }
 
     // MARK: - 侧栏
@@ -53,7 +57,8 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Claude 专属通道")
                         .font(.system(size: 13, weight: .semibold))
-                    Text(store.status?.desktopInstalled == true ? "Desktop 已安装 · v3.0" : "Desktop 未安装 · v3.0")
+                    let desktop = store.status?.desktopInstalled == true ? "Desktop 已安装" : "Desktop 未安装"
+                    Text(appVersionLabel.map { "\(desktop) · \($0)" } ?? desktop)
                         .font(.system(size: 10.5))
                         .foregroundColor(.secondary)
                 }
@@ -161,17 +166,11 @@ struct ContentView: View {
                     valueColor: guardUp ? Brand.green : .secondary)
 
             Button {
-                let appURL = URL(fileURLWithPath: "/Applications/Clash Party.app")
-                if FileManager.default.fileExists(atPath: appURL.path) {
-                    NSWorkspace.shared.open(appURL)
-                    store.showToast(.info, "已唤起 Clash Party")
-                } else {
-                    store.showToast(.warning, "未找到 /Applications/Clash Party.app")
-                }
+                showingSetup = true
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "globe").font(.system(size: 10))
-                    Text("打开 Clash Party").font(.system(size: 11))
+                    Text("接入本机 Mihomo").font(.system(size: 11))
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 4)
@@ -235,8 +234,8 @@ struct ContentView: View {
     @ViewBuilder
     private var detailContent: some View {
         switch store.selectedTab {
-        case .launch: LaunchCenterView(store: store)
-        case .nodes: NodeBindView(store: store)
+        case .launch: LaunchCenterView(store: store) { showingSetup = true }
+        case .nodes: NodeBindView(store: store) { showingSetup = true }
         case .wipe: DataWipeView(store: store)
         case .rocket: ShadowrocketView(store: store)
         case .security: SecurityCheckView(store: store)

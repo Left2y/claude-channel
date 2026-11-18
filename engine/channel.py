@@ -26,20 +26,28 @@ Claude 专属通道（mihomo 版）
 
 import argparse
 import asyncio
-import glob
 import http.client
+import io
+import ipaddress
 import json
 import os
 import re
 import shutil
+import plistlib
 import signal
+import ssl
 import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from urllib.parse import quote, urlsplit
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
+
+import mihomo
 
 HOME = os.path.expanduser("~")
 CFG_DIR = os.path.join(HOME, ".config/alma/claude-channel")
@@ -51,7 +59,9 @@ LOG_PATH = os.path.join(STATE_DIR, "bridge.log")
 LOCK_FLAG = os.path.join(STATE_DIR, "lock.flag")
 
 DEFAULTS = {
-    # mihomo（Clash Party）外部控制器：unix socket，文件名带 pid，动态发现
+    # Clash Party 兼容入口。向导也可保存显式的本机控制器。
+    "controller_transport": "party",
+    "controller_endpoint": "",
     "sock_glob": "/tmp/mihomo-party-*.sock",
     "group": "Claude",
     # 专属通道监听
@@ -113,12 +123,22 @@ def log(msg):
         pass
 
 
+def write_json(path, data):
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=directory, mode="w", encoding="utf-8", delete=False) as f:
+        tmp = f.name
+        try:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.close()
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+
+
 def save_state(st):
-    os.makedirs(STATE_DIR, exist_ok=True)
-    tmp = STATE_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(st, f, ensure_ascii=False)
-    os.replace(tmp, STATE_PATH)
+    write_json(STATE_PATH, st)
 
 
 def read_state():
@@ -131,59 +151,12 @@ def read_state():
 
 # ---------------------------------------------------------------- mihomo
 
-class UnixHTTPConnection(http.client.HTTPConnection):
-    def __init__(self, sock_path, timeout=4.0):
-        http.client.HTTPConnection.__init__(self, "localhost", timeout=timeout)
-        self.sock_path = sock_path
-
-    def connect(self):
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(self.timeout)
-        s.connect(self.sock_path)
-        self.sock = s
-
-
-def find_sock(cfg):
-    env = os.environ.get("MIHOMO_SOCK")
-    if env and os.path.exists(env):
-        return env
-    cands = [p for p in glob.glob(cfg["sock_glob"]) if os.path.exists(p)]
-    cands.sort(key=lambda p: os.path.getmtime(p), reverse=True)
-    return cands[0] if cands else ""
-
-
 def api_get(cfg, path, timeout=4.0):
-    sock = find_sock(cfg)
-    if not sock:
-        raise RuntimeError("找不到 mihomo 控制器 socket（Clash Party 没在跑？）")
-    c = UnixHTTPConnection(sock, timeout=timeout)
-    try:
-        c.request("GET", path, headers={"Host": "localhost"})
-        r = c.getresponse()
-        body = r.read()
-        if r.status != 200:
-            raise RuntimeError(f"mihomo API {path} -> HTTP {r.status}")
-        return json.loads(body.decode("utf-8"))
-    finally:
-        c.close()
+    return mihomo.request(cfg, "GET", path, timeout=timeout)
 
 
 def api_put(cfg, path, payload, timeout=4.0):
-    sock = find_sock(cfg)
-    if not sock:
-        raise RuntimeError("找不到 mihomo 控制器 socket（Clash Party 没在跑？）")
-    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    c = UnixHTTPConnection(sock, timeout=timeout)
-    try:
-        c.request("PUT", path, body=data, headers={"Host": "localhost", "Content-Type": "application/json"})
-        r = c.getresponse()
-        body = r.read()
-        if r.status not in (200, 204):
-            msg = body.decode("utf-8", "ignore").strip()
-            raise RuntimeError(f"mihomo API PUT {path} -> HTTP {r.status} {msg}")
-        return json.loads(body.decode("utf-8")) if body else {}
-    finally:
-        c.close()
+    return mihomo.request(cfg, "PUT", path, body=payload, timeout=timeout)
 
 
 def group_now(cfg):
@@ -193,58 +166,131 @@ def group_now(cfg):
 
 # ---------------------------------------------------------------- 核验
 
-def egress_trace(cfg):
-    """通过 mihomo 混合端口请求 claude.ai/cdn-cgi/trace，拿真实出口。"""
-    host = "claude.ai"
-    c = http.client.HTTPSConnection(cfg["upstream_host"], cfg["upstream_port"], timeout=15)
+PROBE_HOSTS = ("claude.ai", "api.anthropic.com", "js.stripe.com")
+
+
+def selected_node(cfg, secret=None):
+    bound = cfg.get("bound_node", "")
+    if not bound:
+        raise ValueError("请先在接入向导绑定节点")
+    proxies = mihomo.request(cfg, "GET", "/proxies", timeout=2, secret=secret).get("proxies", {})
+    group = proxies.get(cfg["group"], {})
+    node = proxies.get(bound, {})
+    if group.get("type") != "Selector" or bound not in group.get("all", ()):
+        raise ValueError(f"策略组「{cfg['group']}」不包含可手动选择的绑定节点")
+    if not is_proxy_node(node):
+        raise ValueError("请选择实际代理节点，不能绑定直连、拒绝项或子策略组")
+    if group.get("now") != bound:
+        raise ValueError(f"请在代理客户端把「{cfg['group']}」切换到「{bound}」")
+    return bound
+
+
+def check_proxy_chain(cfg, source_port, host, port, secret=None):
+    # SOCKS/CONNECT may reply just before the core registers the live connection.
+    for delay in (0, .05, .10, .20, .35, .50, .75):
+        if delay:
+            time.sleep(delay)
+        data = mihomo.request(cfg, "GET", "/connections", timeout=2, secret=secret)
+        for connection in data.get("connections") or ():
+            meta = connection.get("metadata") or {}
+            target = meta.get("host") or meta.get("destinationIP") or ""
+            if (str(meta.get("sourcePort")) != str(source_port)
+                    or str(meta.get("destinationPort")) != str(port)
+                    or target.rstrip(".").lower() != host.rstrip(".").lower()):
+                continue
+            chain = connection.get("chains") or ()
+            if chain and chain[0] == cfg.get("bound_node") and cfg["group"] in chain[1:]:
+                return
+            observed = " → ".join(reversed(chain)) if chain else "未报告代理链"
+            raise ValueError(f"走了 {observed}，预期「{cfg['group']} → {cfg.get('bound_node', '')}」")
+    raise ValueError("Mihomo 未报告此连接的代理链")
+
+
+class VerifiedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, cfg, host, secret):
+        super().__init__(host, timeout=6, context=ssl.create_default_context())
+        self.cfg = cfg
+        self.probe_host = host
+        self.secret = secret
+
+    def connect(self):
+        # Validate the very socket that will carry TLS, before sending a request.
+        sock = socket.create_connection((self.cfg["upstream_host"], self.cfg["upstream_port"]), timeout=6)
+        try:
+            with sock.makefile("rb") as reader:
+                sock.sendall(b"\x05\x01\x00")
+                if reader.read(2) != b"\x05\x00":
+                    raise OSError("Mihomo 混合端口未接受无认证 SOCKS5")
+                name = self.probe_host.encode("ascii")
+                sock.sendall(b"\x05\x01\x00\x03" + bytes([len(name)]) + name + b"\x01\xbb")
+                header = reader.read(4)
+                if len(header) != 4 or header[:2] != b"\x05\x00":
+                    raise OSError("Mihomo 拒绝探测连接")
+                if header[3] == 3:
+                    length = reader.read(1)
+                    size = length[0] if length else None
+                else:
+                    size = {1: 4, 4: 16}.get(header[3])
+                if size is None or len(reader.read(size + 2)) != size + 2:
+                    raise OSError("Mihomo 返回了不完整的 SOCKS5 响应")
+            check_proxy_chain(self.cfg, sock.getsockname()[1], self.probe_host, 443, self.secret)
+            self.sock = self._context.wrap_socket(sock, server_hostname=self.probe_host)
+        except BaseException:
+            sock.close()
+            raise
+
+
+def probe_route(cfg, host, secret=None):
+    path = {"claude.ai": "/cdn-cgi/trace", "js.stripe.com": "/v3/"}.get(host, "/")
+    conn = VerifiedHTTPSConnection(cfg, host, secret)
     try:
-        c.set_tunnel(host, 443)
-        c.request("GET", "/cdn-cgi/trace", headers={"Host": host, "User-Agent": "curl/8.7.1"})
-        r = c.getresponse()
-        body = r.read().decode("utf-8", "ignore")
-        if r.status != 200:
-            raise RuntimeError(f"trace HTTP {r.status}")
-        out = {}
-        for ln in body.splitlines():
-            if "=" in ln:
-                k, v = ln.split("=", 1)
-                out[k] = v
-        return out
+        conn.request("GET", path, headers={"Host": host, "Connection": "close"})
+        reply = conn.getresponse()
+        if host == "claude.ai":
+            if reply.status != 200:
+                raise ValueError(f"出口探测 HTTP {reply.status}")
+            text = reply.read(8192).decode("utf-8", "replace")
+            trace = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+            ipaddress.ip_address(trace.get("ip", ""))
+            if cfg.get("require_loc") and trace.get("loc") != cfg["require_loc"]:
+                raise ValueError(f"出口地区为 {trace.get('loc') or '未知'}，预期 {cfg['require_loc']}")
+            if trace.get("warp") == "on":
+                raise ValueError("实测出口走了 WARP")
+            if cfg.get("bound_ip") and trace["ip"] != cfg["bound_ip"]:
+                raise ValueError("实测出口与绑定 IP 不一致")
+            return trace
+        if host == "js.stripe.com" and not 200 <= reply.status < 400:
+            raise ValueError(f"Stripe 探测 HTTP {reply.status}")
+        # An API response without credentials (often 401/404) still proves TLS and routing.
+        return {}
     finally:
-        c.close()
+        conn.close()
 
 
-def verify(cfg):
+def verify(cfg, *, all_hosts=False, secret=None):
     res = {"ok": False, "ts": int(time.time()), "group": cfg["group"],
-           "node": "", "ip": "", "family": "", "loc": "", "colo": "", "reasons": []}
-    # 1) 策略组当前节点
+           "node": "", "ip": "", "family": "", "loc": "", "colo": "", "reasons": [], "checks": []}
     try:
-        node = group_now(cfg)
-        res["node"] = node
-        if not node:
-            res["reasons"].append("策略组没有选中节点")
-        else:
-            if not re.search(cfg["node_allow"], node):
-                res["reasons"].append(f"节点不是住宅专线：{node}")
-            if re.search(cfg["node_deny"], node):
-                res["reasons"].append(f"节点命中排除规则：{node}")
-    except Exception as e:
-        res["reasons"].append(f"读不到 mihomo：{e}")
+        res["node"] = selected_node(cfg, secret)
+    except (ValueError, mihomo.ControllerError) as exc:
+        res["reasons"].append(str(exc))
+        return res
 
-    # 2) 真实出口
-    try:
-        tr = egress_trace(cfg)
-        res["ip"] = tr.get("ip", "")
-        res["family"] = ip_family(res["ip"])
-        res["loc"] = tr.get("loc", "")
-        res["colo"] = tr.get("colo", "")
-        if cfg.get("require_loc") and res["loc"] != cfg["require_loc"]:
-            res["reasons"].append(f"出口地区不是 {cfg['require_loc']}：{res['loc'] or '未知'}")
-        if tr.get("warp") == "on":
-            res["reasons"].append("出口走了 WARP")
-    except Exception as e:
-        res["reasons"].append(f"出口探测失败：{e}")
-
+    hosts = PROBE_HOSTS if all_hosts else PROBE_HOSTS[:1]
+    with ThreadPoolExecutor(max_workers=len(hosts)) as workers:
+        probes = [workers.submit(probe_route, cfg, host, secret) for host in hosts]
+        for host, probe in zip(hosts, probes):
+            try:
+                trace = probe.result()
+            except (OSError, ValueError, http.client.HTTPException, mihomo.ControllerError) as exc:
+                res["reasons"].append(f"{host}：{exc}")
+                res["checks"].append({"host": host, "ok": False, "detail": str(exc)})
+                continue
+            if trace:
+                res.update(ip=trace["ip"], family=ip_family(trace["ip"]),
+                           loc=trace.get("loc", ""), colo=trace.get("colo", ""))
+            res["checks"].append({"host": host, "ok": True,
+                                  "detail": f"{cfg['group']} → {res['node']}"})
     res["ok"] = not res["reasons"]
     return res
 
@@ -275,35 +321,44 @@ def forced_lock():
     return ""
 
 
-async def upstream_dial(cfg, host, port):
-    """连 mihomo 混合端口，用 SOCKS5 把目标交出去（域名交给 mihomo 解析）。"""
-    r, w = await asyncio.open_connection(cfg["upstream_host"], cfg["upstream_port"])
-    w.write(b"\x05\x01\x00")
-    await w.drain()
-    if await r.readexactly(2) != b"\x05\x00":
-        w.close()
-        raise OSError("upstream socks handshake failed")
-    if re.match(r"^\d+\.\d+\.\d+\.\d+$", host):
-        req = b"\x05\x01\x00\x01" + socket.inet_aton(host)
+async def _socks_connect(reader, writer, host, port):
+    writer.write(b"\x05\x01\x00")
+    await writer.drain()
+    if await reader.readexactly(2) != b"\x05\x00":
+        raise OSError("Mihomo 混合端口未接受无认证 SOCKS5")
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        name = host.encode("idna")
+        request = b"\x03" + bytes([len(name)]) + name
     else:
-        hb = host.encode("idna") if any(ord(ch) > 127 for ch in host) else host.encode()
-        req = b"\x05\x01\x00\x03" + bytes([len(hb)]) + hb
-    w.write(req + struct.pack(">H", port))
-    await w.drain()
-    head = await r.readexactly(4)
-    if head[1] != 0x00:
-        w.close()
-        raise OSError(f"upstream socks connect failed (rep={head[1]})")
-    atyp = head[3]
-    if atyp == 1:
-        await r.readexactly(4)
-    elif atyp == 3:
-        n = (await r.readexactly(1))[0]
-        await r.readexactly(n)
-    elif atyp == 4:
-        await r.readexactly(16)
-    await r.readexactly(2)
-    return r, w
+        request = (b"\x01" if address.version == 4 else b"\x04") + address.packed
+    writer.write(b"\x05\x01\x00" + request + struct.pack(">H", port))
+    await writer.drain()
+    header = await reader.readexactly(4)
+    if header[0] != 5 or header[1] != 0:
+        raise OSError(f"Mihomo 拒绝 SOCKS5 连接（{header[1]}）")
+    size = {1: 4, 4: 16}.get(header[3])
+    if header[3] == 3:
+        size = (await reader.readexactly(1))[0]
+    if size is None:
+        raise OSError("无效的 SOCKS5 响应")
+    await reader.readexactly(size + 2)
+
+
+async def upstream_dial(cfg, host, port):
+    reader, writer = await asyncio.wait_for(
+        asyncio.open_connection(cfg["upstream_host"], cfg["upstream_port"]), timeout=6)
+    try:
+        await asyncio.wait_for(_socks_connect(reader, writer, host, port), timeout=6)
+        source_port = writer.get_extra_info("sockname")[1]
+        await asyncio.to_thread(check_proxy_chain, cfg, source_port, host, port)
+        if cfg is not STATE.get("cfg") or not STATE["ok"] or forced_lock():
+            raise OSError("通道已锁定")
+    except BaseException:
+        writer.close()
+        raise
+    return reader, writer
 
 
 async def pipe(a_r, a_w, b_r, b_w):
@@ -323,14 +378,13 @@ async def pipe(a_r, a_w, b_r, b_w):
             except Exception:
                 pass
 
-    t1 = asyncio.ensure_future(one(a_r, b_w))
-    t2 = asyncio.ensure_future(one(b_r, a_w))
-    await asyncio.wait([t1, t2], return_when=asyncio.ALL_COMPLETED)
-    for w in (a_w, b_w):
-        try:
-            w.close()
-        except Exception:
-            pass
+    STATE["tunnels"].update((a_w, b_w))
+    try:
+        await asyncio.gather(one(a_r, b_w), one(b_r, a_w))
+    finally:
+        for writer in (a_w, b_w):
+            STATE["tunnels"].discard(writer)
+            writer.close()
 
 
 async def handle_socks5(cfg, reader, writer):
@@ -466,30 +520,50 @@ async def handle_conn(cfg, reader, writer):
             pass
 
 
+def apply_bridge_verification(res):
+    was = STATE["ok"]
+    STATE["ok"] = res["ok"]
+    STATE["reason"] = "；".join(res["reasons"]) or "已核验绑定节点"
+    save_state(res)
+    if not res["ok"]:
+        for writer in STATE["tunnels"]:
+            writer.close()
+    if was != res["ok"]:
+        msg = f"{res['node']} / {mask(res['ip'])} ({res['loc']})" if res["ok"] else STATE["reason"]
+        log(f"通道{'解锁' if res['ok'] else '锁死'}：{msg}")
+
+
 async def verify_loop(cfg):
+    last_checked = 0.0
     while True:
         try:
-            res = verify(cfg)
-        except Exception as e:
-            res = {"ok": False, "ts": int(time.time()), "reasons": [f"核验异常：{e}"],
-                   "node": "", "ip": "", "loc": "", "colo": ""}
-        was = STATE["ok"]
-        STATE["ok"] = res["ok"]
-        STATE["reason"] = "；".join(res["reasons"]) if res["reasons"] else "住宅出口正常"
-        save_state(res)
-        if res["ok"] != was:
-            if res["ok"]:
-                log(f"通道解锁：{res['node']} / {mask(res['ip'])} ({res['loc']})")
-            else:
-                log(f"通道锁死：{STATE['reason']}")
-        await asyncio.sleep(cfg["verify_interval"])
+            current = load_cfg()
+            if current != cfg:
+                cfg = current
+                STATE["cfg"] = cfg
+                apply_bridge_verification({"ok": False, "ts": int(time.time()), "reasons": ["接入设置已变更，正在重新核验"]})
+            reason = forced_lock()
+            if reason:
+                raise ValueError(reason)
+            if not cfg.get("bound_node") or await asyncio.to_thread(group_now, cfg) != cfg["bound_node"]:
+                raise ValueError("当前节点与绑定节点不一致，请切回绑定节点")
+            if not STATE["ok"] or time.monotonic() - last_checked >= cfg["verify_interval"]:
+                result = await asyncio.to_thread(verify, cfg)
+                if forced_lock():
+                    raise ValueError(forced_lock())
+                apply_bridge_verification(result)
+                last_checked = time.monotonic()
+        except (ValueError, mihomo.ControllerError) as exc:
+            apply_bridge_verification({"ok": False, "ts": int(time.time()), "reasons": [str(exc)]})
+        await asyncio.sleep(1.5)
 
 
 async def serve(cfg):
     STATE["ok"] = False
+    STATE["cfg"] = cfg
     asyncio.ensure_future(verify_loop(cfg))
     server = await asyncio.start_server(
-        lambda r, w: handle_conn(cfg, r, w), cfg["listen_host"], cfg["listen_port"]
+        lambda r, w: handle_conn(STATE["cfg"], r, w), cfg["listen_host"], cfg["listen_port"]
     )
     log(f"bridge listening on {cfg['listen_host']}:{cfg['listen_port']} -> "
         f"{cfg['upstream_host']}:{cfg['upstream_port']} (group={cfg['group']})")
@@ -533,7 +607,9 @@ def _ensure_installed_engine(force=False):
     try:
         os.makedirs(INSTALLED_ENGINE_DIR, mode=0o755, exist_ok=True)
         dst_py = os.path.join(INSTALLED_ENGINE_DIR, "channel.py")
-        shutil.copy2(cur, dst_py)
+        if os.path.abspath(cur) != os.path.abspath(dst_py):
+            shutil.copy2(cur, dst_py)
+            shutil.copy2(mihomo.__file__, os.path.join(INSTALLED_ENGINE_DIR, "mihomo.py"))
         os.chmod(dst_py, 0o755)
         src_prof = os.path.join(os.path.dirname(cur), "profiles")
         dst_prof = os.path.join(INSTALLED_ENGINE_DIR, "profiles")
@@ -568,7 +644,7 @@ def cmd_status(cfg, as_json=False):
         cur_node = group_now(cfg)
     except Exception:
         cur_node = ""
-    if not st or (cur_node and st.get("node") != cur_node):
+    if not st or not cur_node or cur_node != cfg.get("bound_node") or st.get("node") != cur_node:
         st = verify(cfg)
         save_state(st)
 
@@ -708,14 +784,12 @@ def cmd_run(cfg, argv):
 
     env = dict(os.environ)
     proxy = f"http://{cfg['listen_host']}:{cfg['listen_port']}"
-    if port_open(cfg["listen_host"], cfg["listen_port"]):
-        env["HTTP_PROXY"] = env["http_proxy"] = proxy
-        env["HTTPS_PROXY"] = env["https_proxy"] = proxy
-        env["ALL_PROXY"] = env["all_proxy"] = f"socks5h://{cfg['listen_host']}:{cfg['listen_port']}"
-    else:
-        up = f"http://{cfg['upstream_host']}:{cfg['upstream_port']}"
-        env["HTTP_PROXY"] = env["http_proxy"] = up
-        env["HTTPS_PROXY"] = env["https_proxy"] = up
+    if not port_open(cfg["listen_host"], cfg["listen_port"]) or forced_lock():
+        print("请先启动并解锁专属通道", file=sys.stderr)
+        return 1
+    env["HTTP_PROXY"] = env["http_proxy"] = proxy
+    env["HTTPS_PROXY"] = env["https_proxy"] = proxy
+    env["ALL_PROXY"] = env["all_proxy"] = f"socks5h://{cfg['listen_host']}:{cfg['listen_port']}"
     env["NO_PROXY"] = env["no_proxy"] = "localhost,127.0.0.1,::1"
     env["TZ"] = cfg["tz"]
     env["LANG"] = cfg["lang"]
@@ -766,14 +840,12 @@ def cmd_sandbox(cfg, profile, argv, skip_verify=False):
 
     env = dict(os.environ)
     proxy = f"http://{cfg['listen_host']}:{cfg['listen_port']}"
-    if port_open(cfg["listen_host"], cfg["listen_port"]):
-        env["HTTP_PROXY"] = env["http_proxy"] = proxy
-        env["HTTPS_PROXY"] = env["https_proxy"] = proxy
-        env["ALL_PROXY"] = env["all_proxy"] = f"socks5h://{cfg['listen_host']}:{cfg['listen_port']}"
-    else:
-        up = f"http://{cfg['upstream_host']}:{cfg['upstream_port']}"
-        env["HTTP_PROXY"] = env["http_proxy"] = up
-        env["HTTPS_PROXY"] = env["https_proxy"] = up
+    if not skip_verify and (not port_open(cfg["listen_host"], cfg["listen_port"]) or forced_lock()):
+        print("请先启动并解锁专属通道", file=sys.stderr)
+        return 1
+    env["HTTP_PROXY"] = env["http_proxy"] = proxy
+    env["HTTPS_PROXY"] = env["https_proxy"] = proxy
+    env["ALL_PROXY"] = env["all_proxy"] = f"socks5h://{cfg['listen_host']}:{cfg['listen_port']}"
     env["NO_PROXY"] = env["no_proxy"] = "localhost,127.0.0.1,::1"
     env["TZ"] = cfg["tz"]
     env["LANG"] = cfg["lang"]
@@ -894,9 +966,14 @@ def _sb_selftest(profile, script, cfg=None):
             pass
 
 
-def _mihomo_cfg_path(cfg):
-    return cfg.get("mihomo_config") or os.path.expanduser(
-        "~/Library/Application Support/mihomo-party/work/config.yaml")
+def is_proxy_node(node):
+    return bool(node.get("type") and "all" not in node and node["type"].upper() not in {
+        "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE",
+    })
+
+
+def is_recommended_node(cfg, name):
+    return bool(re.search(cfg["node_allow"], name) and not re.search(cfg["node_deny"], name))
 
 
 def collect_checks(cfg):
@@ -950,29 +1027,20 @@ def collect_checks(cfg):
     except Exception as e:
         add("stripe", "Stripe 订阅收银台链路", "warn", f"探测失败：{e}")
 
-    # 6 遥测阻断（按规则行解析：必须是 域名 → REJECT，走代理不算拦截）
-    cfgp = _mihomo_cfg_path(cfg)
+    # An unverified runtime rule is not a pass.
     try:
-        txt = open(cfgp, encoding="utf-8", errors="ignore").read()
-        rules = []
-        for line in txt.splitlines():
-            line = line.strip()
-            if line.startswith("- ") and "REJECT" in line.upper():
-                rules.append(line)
-        covered = []
-        for d in TELEMETRY_DOMAINS:
-            if any(d in r and "REJECT" in r.upper() for r in rules):
-                covered.append(d)
-        missing = [d for d in TELEMETRY_DOMAINS if d not in covered]
-        if not missing:
-            add("telemetry", "遥测与指纹上报阻断", "ok",
-                f"{len(covered)}/{len(TELEMETRY_DOMAINS)} 域名已 REJECT（路由第 0 层）")
-        elif covered:
-            add("telemetry", "遥测与指纹上报阻断", "warn", "未拦截：" + "、".join(missing))
+        rules = _rules_list(cfg)
+        missing = []
+        for host in TELEMETRY_DOMAINS:
+            rule = _match_rule(host, rules)
+            if not rule or not rule.get("proxy", "").upper().startswith("REJECT"):
+                missing.append(host)
+        if missing:
+            add("telemetry", "遥测与指纹上报阻断", "warn", "未确认已阻断：" + "、".join(missing))
         else:
-            add("telemetry", "遥测与指纹上报阻断", "fail", "mihomo 里没有遥测 REJECT 规则")
-    except Exception as e:
-        add("telemetry", "遥测与指纹上报阻断", "warn", f"读不到 mihomo 配置：{e}")
+            add("telemetry", "遥测与指纹上报阻断", "ok", f"{len(TELEMETRY_DOMAINS)} 个域名命中 REJECT")
+    except mihomo.ControllerError as exc:
+        add("telemetry", "遥测与指纹上报阻断", "warn", str(exc))
 
     # 7 CLI / IDE 接管
     wrapper = os.path.join(GUARD_DIR, "claude_cli_sandbox.sh")
@@ -1074,7 +1142,7 @@ def cmd_nodes(cfg, as_json=False):
                 last_delay = int(hist[-1].get("delay") or 0)
             except Exception:
                 last_delay = 0
-        is_res = bool(re.search(cfg["node_allow"], n) and not re.search(cfg["node_deny"], n))
+        is_res = is_proxy_node(p)
         items.append({
             "name": n,
             "is_residential": is_res,
@@ -1115,27 +1183,15 @@ def cmd_bind(cfg, node, do_switch=False):
         except Exception as e:
             print(f"切换节点失败：{e}", file=sys.stderr)
             return 1
-    cfg["bound_node"] = node
-    os.makedirs(os.path.dirname(CFG_PATH), exist_ok=True)
-    tmp = CFG_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, CFG_PATH)
-    # 同步一份给包装器
-    try:
-        os.makedirs(GUARD_DIR, exist_ok=True)
-        with open(os.path.join(GUARD_DIR, "channel_config.json"), "w", encoding="utf-8") as f:
-            json.dump({"residential_index_id": node, "bound_ip": cfg.get("bound_ip", ""),
-                       "target_timezone": cfg.get("tz", "America/New_York")}, f, ensure_ascii=False)
-    except OSError:
-        pass
-    res = verify(cfg)
+    changed = {**cfg, "bound_node": node}
+    if cfg.get("bound_node") != node:
+        changed.pop("bound_ip", None)
+    res = verify(changed, all_hosts=True)
+    if not res["ok"]:
+        print("未保存绑定：" + "；".join(res["reasons"]), file=sys.stderr)
+        return 1
+    write_json(CFG_PATH, changed)
     save_state(res)
-    if res.get("ok") and os.path.exists(LOCK_FLAG):
-        try:
-            os.remove(LOCK_FLAG)
-        except OSError:
-            pass
     print(f"已{'切换并' if do_switch else ''}绑定唯一放行节点：{node}")
     return 0
 
@@ -1222,6 +1278,9 @@ def cmd_guard(cfg, action, daemon_dir=None):
         return 0
 
     # on
+    if not cfg.get("bound_node") or not port_open(cfg["listen_host"], cfg["listen_port"]):
+        print("请先通过接入向导绑定节点并启动专属通道", file=sys.stderr)
+        return 1
     _ensure_installed_engine(force=True)
     src = _guard_daemon_dir(daemon_dir)
     if not src:
@@ -1355,23 +1414,22 @@ def _rules_list(cfg):
 
 
 def _match_rule(host, rules):
-    """按顺序模拟 mihomo 的域名匹配，返回第一条命中的规则。"""
+    """Return a provable first match, or None if earlier rules need the core to decide."""
     h = host.lower()
     for r in rules:
+        if (r.get("extra") or {}).get("disabled"):
+            continue
         t = (r.get("type") or "").lower()
         p = r.get("payload") or ""
         pl = p.lower()
-        target = r.get("proxy") or ""
         if t == "domain" and h == pl:
             return r
         if t == "domainsuffix" and (h == pl or h.endswith("." + pl)):
             return r
         if t == "domainkeyword" and pl and pl in h:
             return r
-        if t == "geosite" and pl == "anthropic" and "anthropic" in h:
-            return r
-        if t == "geosite" and pl and pl in h:
-            return r
+        if t not in {"domain", "domainsuffix", "domainkeyword", "match"}:
+            return None
         if t == "match":
             return r
     return None
@@ -1397,7 +1455,8 @@ def audit_routes(cfg, with_hits=True):
         elif exp == "REJECT":
             ok = target.upper().startswith("REJECT")
         else:
-            ok = target not in ("DIRECT", "REJECT", "REJECT-DROP") and target != ""
+            exp = cfg["group"]
+            ok = bool(r) and target == exp
         items.append({
             "domain": host, "class": cls, "expect": exp,
             "rule": rule_txt, "target": target, "ok": ok,
@@ -1621,7 +1680,7 @@ def _watch_routes(cfg):
                 log("routes watch 已收到 SIGUSR1，统计已清零")
 
             try:
-                d = api_get(cfg, "/connections")
+                d = api_get(load_cfg(), "/connections")
             except Exception as e:
                 log(f"routes watch 读 /connections 失败：{e}")
                 wake_event.wait(3.0)
@@ -1786,40 +1845,42 @@ def cmd_autostart(cfg, on):
         return 0
 
     os.makedirs(os.path.dirname(PLIST_PATH), exist_ok=True)
-    script = _ensure_installed_engine()
-    plist = f"""<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>{PLIST_LABEL}</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>/usr/bin/python3</string>
-    <string>{script}</string>
-    <string>_serve</string>
-  </array>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-  <key>StandardOutPath</key><string>{os.path.join(STATE_DIR, 'launchd.out.log')}</string>
-  <key>StandardErrorPath</key><string>{os.path.join(STATE_DIR, 'launchd.err.log')}</string>
-  <key>ProcessType</key><string>Background</string>
-</dict>
-</plist>
-"""
+    script = _ensure_installed_engine(force=True)
     os.makedirs(STATE_DIR, exist_ok=True)
-    with open(PLIST_PATH, "w", encoding="utf-8") as f:
-        f.write(plist)
+    launch_env = {key: os.environ[key] for key in ("CLAUDE_CHANNEL_CONFIG", "CLAUDE_CHANNEL_STATE")
+                  if key in os.environ}
+    with open(PLIST_PATH, "wb") as f:
+        plistlib.dump({
+            "Label": PLIST_LABEL,
+            "ProgramArguments": ["/usr/bin/python3", script, "_serve"],
+            "RunAtLoad": True, "KeepAlive": True, "ProcessType": "Background",
+            "StandardOutPath": os.path.join(STATE_DIR, "launchd.out.log"),
+            "StandardErrorPath": os.path.join(STATE_DIR, "launchd.err.log"),
+            "EnvironmentVariables": launch_env,
+        }, f)
     # 先关掉手动起的那个，避免抢端口
     cmd_down(cfg)
     subprocess.run(["launchctl", "bootout", f"gui/{uid}/{PLIST_LABEL}"],
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(20):
+        if not port_open(cfg["listen_host"], cfg["listen_port"]):
+            break
+        time.sleep(.1)
+    else:
+        print("专属通道端口已被其他进程占用")
+        return 1
     r = subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", PLIST_PATH],
                        capture_output=True, text=True)
-    if r.returncode != 0 and r.stderr.strip():
-        print(f"⚠️ launchctl bootstrap: {r.stderr.strip()}")
-    time.sleep(1.5)
-    print(f"已设置开机自启（{PLIST_PATH}）")
-    return cmd_status(cfg)
+    if r.returncode:
+        print(f"启动专属通道失败：{r.stderr.strip()}")
+        return 1
+    for _ in range(40):
+        if port_open(cfg["listen_host"], cfg["listen_port"]):
+            print("专属通道已启动")
+            return 0
+        time.sleep(.1)
+    print("专属通道未开始监听，请检查本机端口占用与通道日志")
+    return 1
 
 
 def cmd_conf(cfg):
@@ -1879,9 +1940,95 @@ FINAL,PROXY,dns-failed
 """)
 
 
+def discover_setup(cfg, secret):
+    def get(path):
+        return mihomo.request(cfg, "GET", path, timeout=2, secret=secret)
+
+    version = get("/version")
+    if not version.get("meta") or not version.get("version"):
+        raise ValueError("控制器未报告 Mihomo 核心版本")
+    settings = get("/configs")
+    port = settings.get("mixed-port")
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("请在代理客户端启用本机混合代理端口（Mixed Port）")
+    if port == cfg["listen_port"]:
+        raise ValueError("混合端口与专属通道端口冲突，请在代理客户端更换混合端口")
+    if settings.get("mode", "").lower() != "rule":
+        raise ValueError("请在代理客户端切换到规则模式")
+    proxies = get("/proxies").get("proxies", {})
+    groups = []
+    for name, group in sorted(proxies.items()):
+        if name == "GLOBAL" or group.get("type") != "Selector":
+            continue
+        nodes = [{"name": node, "recommended": is_recommended_node(cfg, node)}
+                 for node in group.get("all", ()) if is_proxy_node(proxies.get(node, {}))]
+        if nodes:
+            nodes.sort(key=lambda node: not node["recommended"])
+            groups.append({"name": name, "now": group.get("now", ""), "nodes": nodes})
+    if not groups:
+        raise ValueError("未找到可手动选择实际节点的策略组，请在代理客户端创建专用策略组")
+    return {"version": version["version"], "port": port, "endpoint": cfg["controller_endpoint"], "groups": groups}
+
+
+def cmd_setup(cfg, action):
+    result = {"ok": False}
+    try:
+        if action == "current":
+            result.update(ok=True, configured=bool(cfg.get("bound_node")),
+                          transport=cfg["controller_transport"], endpoint=cfg["controller_endpoint"],
+                          group=cfg["group"], node=cfg.get("bound_node", ""), port=cfg["upstream_port"])
+        else:
+            payload = json.load(sys.stdin)
+            if not isinstance(payload, dict):
+                raise ValueError("接入参数必须是对象")
+            def field(name, fallback=""):
+                value = payload.get(name, fallback)
+                if not isinstance(value, str):
+                    raise ValueError("接入参数格式无效")
+                return value
+
+            transport = field("transport", "party")
+            endpoint = mihomo.normalize_endpoint(transport, field("endpoint"))
+            secret = (field("secret") or None) if transport == "http" else None
+            candidate = {**cfg, "controller_transport": transport, "controller_endpoint": endpoint}
+            result.update(discover_setup(candidate, secret))
+            if action == "discover":
+                result["ok"] = True
+            else:
+                group, node = field("group"), field("node")
+                if not any(g["name"] == group and any(n["name"] == node for n in g["nodes"]) for g in result["groups"]):
+                    raise ValueError("请选择现有策略组中的实际代理节点")
+                candidate.update(group=group, bound_node=node, listen_host="127.0.0.1", upstream_host="127.0.0.1",
+                                 upstream_port=result["port"])
+                if any(candidate.get(key) != cfg.get(key) for key in
+                       ("controller_transport", "controller_endpoint", "group", "bound_node")):
+                    candidate.pop("bound_ip", None)
+                checked = verify(candidate, all_hosts=True, secret=secret)
+                result.update(checks=checked["checks"], egress_ip=mask(checked["ip"]))
+                if not checked["ok"]:
+                    raise ValueError("；".join(checked["reasons"]))
+                if action == "save":
+                    if secret is not None:
+                        mihomo.save_secret(endpoint, secret)
+                    write_json(CFG_PATH, candidate)
+                    with redirect_stdout(io.StringIO()) as output:
+                        exit_code = cmd_autostart(candidate, True)
+                    if exit_code:
+                        raise ValueError(output.getvalue().strip())
+                    result["configured"] = True
+                result["ok"] = True
+    except json.JSONDecodeError:
+        result["error"] = "接入参数无法解析"
+    except (ValueError, OSError, EOFError, mihomo.ControllerError) as exc:
+        result["error"] = str(exc)
+    print(json.dumps(result, ensure_ascii=False))
+    return 0 if result["ok"] else 1
+
+
 def main():
     ap = argparse.ArgumentParser(prog="channel.py", description="Claude 专属通道（mihomo 版）")
     sub = ap.add_subparsers(dest="cmd")
+    sub.add_parser("setup").add_argument("action", choices=["current", "discover", "verify", "save"])
     for name in ("status", "verify", "up", "down", "repair", "conf", "run", "autostart",
                  "sandbox", "sandbox-test", "checks", "nodes", "switch", "bind", "guard",
                  "routes", "_serve"):
@@ -1917,6 +2064,9 @@ def main():
             p.add_argument("profile", nargs="?", choices=["daily", "strict", "paranoid"], default="strict")
     a = ap.parse_args()
     cfg = load_cfg()
+    if a.cmd == "setup":
+        return cmd_setup(cfg, a.action)
+
 
     if a.cmd == "_serve":
         try:

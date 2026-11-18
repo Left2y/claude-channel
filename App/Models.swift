@@ -1,5 +1,71 @@
 import Foundation
 
+let appVersionLabel = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
+    .map { "v\($0)" }
+
+enum SetupTransport: String, CaseIterable, Identifiable, Encodable {
+    case party, http, unix
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .party: return "Clash Party（自动连接）"
+        case .http: return "Clash Verge Rev（本机 HTTP）"
+        case .unix: return "手动连接（Unix 套接字）"
+        }
+    }
+}
+
+enum SetupAction: String {
+    case current, discover, verify, save
+
+    var id: String { "setup_\(rawValue)" }
+}
+
+struct SetupRequest: Encodable {
+    var transport: SetupTransport = .party
+    var endpoint = ""
+    var secret = ""
+    var group = ""
+    var node = ""
+}
+
+struct SetupResponse: Decodable, Equatable {
+    struct Group: Decodable, Equatable, Identifiable {
+        struct Node: Decodable, Equatable, Identifiable {
+            let name: String
+            let recommended: Bool
+            var id: String { name }
+        }
+
+        let name: String
+        let now: String
+        let nodes: [Node]
+        var id: String { name }
+    }
+
+    struct Check: Decodable, Equatable, Identifiable {
+        let host: String
+        let ok: Bool
+        let detail: String
+        var id: String { host }
+    }
+
+    let ok: Bool
+    var error: String?
+    var version: String?
+    var port: Int?
+    var endpoint: String?
+    var groups: [Group]?
+    var checks: [Check]?
+    var egressIp: String?
+    var configured: Bool?
+    var transport: String?
+    var group: String?
+    var node: String?
+}
+
 // MARK: - 导航分栏
 
 enum AppTab: Int, CaseIterable, Identifiable {

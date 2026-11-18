@@ -2,11 +2,13 @@ import SwiftUI
 
 struct LaunchCenterView: View {
     @ObservedObject var store: ChannelStore
+    let openSetup: () -> Void
 
     private var isUnlocked: Bool { store.status?.ok == true }
     private var desktopInstalled: Bool { store.status?.desktopInstalled == true }
     private var channelUp: Bool { store.status?.channelRunning == true }
     private var guardUp: Bool { store.status?.guardRunning == true }
+    private var needsSetup: Bool { store.setupCurrent?.configured == false }
 
     private var tzShort: String {
         (store.status?.tz ?? "America/New_York").replacingOccurrences(of: "America/", with: "US / ")
@@ -15,7 +17,9 @@ struct LaunchCenterView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                if !isUnlocked {
+                if needsSetup {
+                    setupEntry
+                } else if !isUnlocked {
                     lockBanner
                 }
 
@@ -112,6 +116,10 @@ struct LaunchCenterView: View {
                                 .font(.system(size: 11.5))
                                 .foregroundColor(.secondary)
                         }
+                        if !needsSetup {
+                            Button("配置通道…", action: openSetup)
+                                .buttonStyle(.link)
+                        }
                         Spacer()
                     }
 
@@ -187,11 +195,34 @@ struct LaunchCenterView: View {
         }
     }
 
+    private var setupEntry: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Image(systemName: "link.badge.plus")
+                .font(.system(size: 18))
+                .foregroundStyle(Brand.accent)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("先配置专属通道")
+                    .font(.system(size: 12.5, weight: .semibold))
+                Text("连接代理客户端，核验策略组和节点后，即可启动专属通道。")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            Button("配置通道…", action: openSetup)
+                .buttonStyle(.borderedProminent)
+                .tint(Brand.accent)
+        }
+        .padding(13)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Brand.cardBg))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Brand.cardBorder))
+    }
+
     private var lockBanner: some View {
         let bound = store.status?.boundNode
-        let hint = (bound?.isEmpty == false)
-            ? "请把 mihomo 的 Claude 策略组切回「\(bound!)」，约 1.5 秒后自动恢复解锁。"
-            : (store.status?.reasons?.first ?? "请前往「节点换绑」选择并绑定美国住宅专线节点。")
+        let hint = bound.flatMap { $0.isEmpty ? nil : "请在代理客户端中将策略组切回「\($0)」，然后等待通道重新核验。" }
+            ?? store.status?.reasons?.first ?? "请使用配置向导连接代理客户端并核验节点。"
         return HStack(alignment: .center, spacing: 12) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundColor(Brand.red)

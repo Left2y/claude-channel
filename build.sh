@@ -1,14 +1,14 @@
 #!/bin/bash
-# 构建「Claude 专属通道 v3.0（mihomo 版）」.app + DMG（自包含工程）
+# 构建「Claude 专属通道」（mihomo 版）的 .app 和 DMG
 set -euo pipefail
 cd "$(dirname "$0")"
 
 APP_NAME="Claude 专属通道"
 BUNDLE_ID="app.alma.claude-channel-1to1"
-VERSION="3.0"
+VERSION="3.1"
 BUILD="build"
 APP="$BUILD/$APP_NAME.app"
-DMG_NAME="Claude专属通道-v3.0-mihomo.dmg"
+DMG_NAME="Claude专属通道-v${VERSION}-mihomo.dmg"
 DMG="outputs/$DMG_NAME"
 
 echo "==> 1/6 清理"
@@ -32,10 +32,10 @@ cp icon/icon-1024.png "$ICONSET/icon_512x512@2x.png"
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 
 echo "==> 4/6 资源（引擎 + 沙盒 + 守护）"
-cp engine/channel.py "$APP/Contents/Resources/channel.py"
+cp engine/channel.py engine/mihomo.py "$APP/Contents/Resources/"
 chmod 755 "$APP/Contents/Resources/channel.py"
-cp -R engine/profiles "$APP/Contents/Resources/profiles"
-cp -R daemon "$APP/Contents/Resources/daemon"
+rsync -a --exclude=__pycache__ --exclude='*.pyc' engine/profiles/ "$APP/Contents/Resources/profiles/"
+rsync -a --exclude=__pycache__ --exclude='*.pyc' daemon/ "$APP/Contents/Resources/daemon/"
 chmod 700 "$APP/Contents/Resources/daemon/claude_cli_sandbox.sh"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
@@ -49,7 +49,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
-  <key>CFBundleVersion</key><string>300</string>
+  <key>CFBundleVersion</key><string>310</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
   <key>NSHighResolutionCapable</key><true/>
@@ -68,18 +68,14 @@ STAGE="$BUILD/dmg"; mkdir -p "$STAGE"
 cp -R "$APP" "$STAGE/"
 ln -s /Applications "$STAGE/Applications"
 cat > "$STAGE/使用说明.txt" <<'TXT'
-Claude 专属通道 v3.0（mihomo 版）
+Claude 专属通道 v3.1（mihomo 版）
 =================================
 
-基于 Clash Party (mihomo) 构建的美国住宅 IP 专属隧道控制面板：
-- 全局动作异步状态机与 Toast 提示反馈
-- 规则监控 2.0：5 秒自动刷新 + Swift Charts 实时流量脉冲与分布图
-- 节点换绑：一键切换 mihomo 策略组节点并绑定唯一放行出口
-- 手机小火箭：内置局域网 HTTP 端点，支持 Shadowrocket 扫码即装
-- 数据清理：实时扫描磁盘占用并一键彻底重置
-
-装好后在「启动中心」开启「10808 专属通道」与「IP 防漏守护」，
-或直接在此窗口完成节点绑定、七项核验与启动 Claude Code。
+适用 Apple Silicon Mac，macOS 13 或更新版本。需要可用的 /usr/bin/python3。
+先在 Clash Party、Clash Verge Rev 或其他 Mihomo 客户端导入自己的节点并运行核心。
+在「启动中心」打开「接入本机 Mihomo」，连接控制器，选定策略组和节点，再验证并保存。
+Clash Verge Rev 用户可在设置中启用「外部控制」，填入本机回环地址和控制密钥。
+需要接管 Claude Code / IDE 时，在启动中心单独开启「IP 防漏守护」。
 TXT
 hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE" -ov -format UDZO -quiet "$DMG"
 hdiutil verify "$DMG" >/dev/null && echo "DMG 校验通过"

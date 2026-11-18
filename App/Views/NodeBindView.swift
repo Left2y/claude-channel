@@ -2,6 +2,7 @@ import SwiftUI
 
 struct NodeBindView: View {
     @ObservedObject var store: ChannelStore
+    let openSetup: () -> Void
     @State private var confirmSysTz = false
 
     private let tzOptions: [(label: String, tz: String)] = [
@@ -47,6 +48,9 @@ struct NodeBindView: View {
                             .font(.system(size: 11)).foregroundColor(.secondary).lineLimit(1)
                         Text("唯一放行绑定：\(store.nodes?.bound?.isEmpty == false ? store.nodes!.bound! : "未绑定")")
                             .font(.system(size: 11, weight: .medium)).foregroundColor(.primary).lineLimit(1)
+                        Button("配置通道…", action: openSetup)
+                            .buttonStyle(.link)
+                            .padding(.top, 3)
                     }
                 } action: {
                     ActionButton(
@@ -88,7 +92,7 @@ struct NodeBindView: View {
                     }
 
                     if nodeItems.isEmpty {
-                        Text("暂未读取到 mihomo 策略组节点（请确认 Clash Party 正在运行）")
+                        Text("暂未读取到 Mihomo 策略组节点，请确认代理客户端正在运行，或打开配置向导检查连接。")
                             .font(.system(size: 11.5)).foregroundColor(.secondary)
                             .padding(.vertical, 12)
                     } else {

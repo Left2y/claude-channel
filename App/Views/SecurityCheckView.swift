@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SecurityCheckView: View {
     @ObservedObject var store: ChannelStore
+    @State private var section: SecuritySection = .policy
 
     private var okCount: Int {
         store.checks.filter { $0.state == "ok" }.count
@@ -20,6 +21,26 @@ struct SecurityCheckView: View {
     }
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Picker("自检视图", selection: $section) {
+                ForEach(SecuritySection.allCases, id: \.self) { item in
+                    Text(item.rawValue).tag(item)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(maxWidth: 450)
+            .padding(.horizontal, 22)
+
+            if section == .checks {
+                checksList
+            } else {
+                ProtectionEvidenceView(store: store, section: section)
+            }
+        }
+    }
+
+    private var checksList: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
                 // 顶部核验汇总与重新核验条
@@ -63,8 +84,8 @@ struct SecurityCheckView: View {
 
                 if store.checks.isEmpty && !store.isRunning("checks_refresh") {
                     HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text("正在加载核验记录…")
+                        if store.checksError == nil { ProgressView().controlSize(.small) }
+                        Text(store.checksError ?? "正在加载核验记录…")
                             .font(.system(size: 11.5))
                             .foregroundColor(.secondary)
                     }
@@ -84,9 +105,9 @@ struct SecurityCheckView: View {
                             )
 
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(originalCheckTitles[c.key] ?? c.title)
+                            Text(securityCheckTitles[c.key] ?? c.title)
                                 .font(.system(size: 12.5, weight: .semibold))
-                            Text(c.detail.isEmpty ? (originalCheckSubtitles[c.key] ?? "") : c.detail)
+                            Text(c.detail.isEmpty ? (securityCheckSubtitles[c.key] ?? "") : c.detail)
                                 .font(.system(size: 11))
                                 .foregroundColor(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)

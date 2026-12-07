@@ -5,6 +5,8 @@ struct NodeBindView: View {
     let openSetup: () -> Void
     @State private var confirmSysTz = false
 
+    private var bindingBusy: Bool { store.isBindingNode || store.isRunning("refresh_bind_bridge") }
+
     private let tzOptions: [(label: String, tz: String)] = [
         ("美东时间", "America/New_York"),
         ("美中时间", "America/Chicago"),
@@ -13,11 +15,16 @@ struct NodeBindView: View {
     ]
 
     private var currentTZ: String {
-        store.status?.tz ?? "America/New_York"
+        store.status?.validatedTimezone ?? ""
+    }
+
+    private var isCurrentTZValid: Bool {
+        ChannelStore.isValidTimezone(currentTZ)
     }
 
     private var currentTZLabel: String {
-        tzOptions.first(where: { $0.tz == currentTZ })?.label ?? "美东时间"
+        guard isCurrentTZValid else { return "无效时区" }
+        return tzOptions.first(where: { $0.tz == currentTZ })?.label ?? currentTZ
     }
 
     private var nodeItems: [NodeItem] {
@@ -41,7 +48,7 @@ struct NodeBindView: View {
                     iconTint: hasBound ? Brand.green : Brand.red,
                     title: "更换唯一放行住宅节点",
                     badge: (hasBound ? "已绑定" : "未绑定", hasBound ? Brand.green : Brand.red),
-                    desc: "改绑后只有绑定节点的出口会放行；切到非绑定节点时，守护会在 1.5 秒内写入锁死标记并终止 Claude 会话。"
+                    desc: "选择节点后核对实际代理链。若换绑失败，会尝试还原切换前的节点。"
                 ) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("策略组当前：\(store.nodes?.now ?? "未读取")")
@@ -61,12 +68,20 @@ struct NodeBindView: View {
                         doneTitle: "已绑定",
                         icon: "checkmark.seal",
                         prominent: true,
-                        disabled: (store.nodes?.now ?? "").isEmpty
+                        disabled: bindingBusy || !nodeItems.contains { $0.isNow && $0.isResidential && !$0.isBound }
                     ) {
                         if let n = store.nodes?.now, !n.isEmpty {
                             store.bindNode(n, switchFirst: false)
                         }
                     }
+                }
+
+                if let binding = store.bindingResult, !binding.ok || binding.stripeWarning != nil {
+                    bindingFeedback(binding)
+                } else if let list = store.nodes, list.error?.isEmpty != false,
+                          let bound = list.bound, !bound.isEmpty, !list.all.contains(bound) {
+                    Label("原绑定已不在策略组内，请从下方重新选择节点。", systemImage: "exclamationmark.triangle")
+                        .font(.callout).foregroundStyle(Brand.orange)
                 }
 
                 // 节点列表卡
@@ -86,8 +101,7 @@ struct NodeBindView: View {
                             icon: "arrow.clockwise",
                             controlSize: .small
                         ) {
-                            store.runAction(id: "refresh_nodes", args: ["nodes", "--json"],
-                                            okText: "节点列表已刷新", refreshNodesAfter: true)
+                            store.refreshNodes(userInitiated: true)
                         }
                     }
 
@@ -113,10 +127,10 @@ struct NodeBindView: View {
                 // 时区对齐卡
                 PaneCard(
                     icon: "clock.badge.checkmark",
-                    iconTint: Brand.blue,
+                    iconTint: isCurrentTZValid ? Brand.blue : Brand.red,
                     title: "通道出口时区对齐",
-                    badge: (currentTZLabel, Brand.blue),
-                    desc: "点击下方时区立即生效并高亮，仅通过 TZ 环境变量作用于通道内启动的 Claude 进程；如需连系统时钟一并对齐可点右侧按钮。"
+                    badge: (currentTZLabel, isCurrentTZValid ? Brand.blue : Brand.red),
+                    desc: "选择通道中新启动进程使用的时区。右侧按钮可在管理员授权后修改 macOS 系统时区。"
                 ) {
                     HStack(spacing: 6) {
                         ForEach(tzOptions, id: \.tz) { opt in
@@ -143,6 +157,7 @@ struct NodeBindView: View {
                                 )
                             }
                             .buttonStyle(.plain)
+                            .disabled(store.isRunning("set_tz"))
                         }
                     }
                 } action: {
@@ -152,8 +167,10 @@ struct NodeBindView: View {
                         title: "同步到系统",
                         runningTitle: "授权中…",
                         icon: "lock.rotation",
+                        disabled: !isCurrentTZValid,
                         controlSize: .small
                     ) {
+                        guard isCurrentTZValid else { return }
                         confirmSysTz = true
                     }
                 }
@@ -163,12 +180,59 @@ struct NodeBindView: View {
         }
         .confirmationDialog("正在同步通道与 macOS 系统时区", isPresented: $confirmSysTz, titleVisibility: .visible) {
             Button("同步为 \(currentTZLabel)（需管理员密码）") {
+                guard isCurrentTZValid else { return }
                 store.syncSystemTimezone(currentTZ, label: currentTZLabel)
             }
             Button("取消", role: .cancel) {}
         } message: {
             Text("将修改 /etc/localtime 为 \(currentTZ)，会影响整个 macOS 系统。如果只想影响通道内 Claude 进程，直接点左侧时区按钮即可。")
         }
+    }
+
+    private func bindingFeedback(_ outcome: NodeBindResult) -> some View {
+        let title = outcome.ok ? "已绑定 Claude，付款链路待修正"
+            : (outcome.stripeWarning != nil ? "Claude 网页和 API 已通过，付款链路未通过" : "未保存绑定")
+        let color = outcome.stripeWarning != nil ? Brand.orange : Brand.red
+        return VStack(alignment: .leading, spacing: 7) {
+            Label(title, systemImage: "exclamationmark.triangle.fill")
+                .font(.callout.weight(.semibold)).foregroundStyle(color)
+            if let target = store.bindingTarget {
+                Text("所选节点：\(target)").font(.caption.weight(.medium))
+            }
+            if let stripe = outcome.stripeWarning {
+                Text("js.stripe.com：\(stripe)").font(.caption).textSelection(.enabled)
+                Text("付款连接必须通过同一绑定链路才会被转发。完成订阅或付款前，请在 Mihomo 修正该域名的分流。")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if let reason = outcome.error {
+                Text(reason).font(.caption).textSelection(.enabled)
+            }
+            if let rollback = outcome.rollback {
+                Text(rollback == "restored" ? "已恢复切换前的节点。" : (rollback == "changed_elsewhere"
+                     ? "策略组选择已在外部变更，请刷新节点列表。" : "未确认节点已恢复，请检查 Mihomo 策略组。"))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if !outcome.ok, let target = store.bindingTarget {
+                if outcome.bridgeUpdateRequired == true {
+                    ActionButton(store: store, actionId: "refresh_bind_bridge", title: "更新并重启通道",
+                                 runningTitle: "正在重启…", icon: "arrow.clockwise", prominent: true,
+                                 disabled: store.isBindingNode, controlSize: .small) {
+                        store.refreshBridgeForBinding()
+                    }
+                } else if outcome.canBindClaudeOnly == true {
+                    Button("仅换绑 Claude（付款暂不可用）") {
+                        store.bindNode(target, switchFirst: store.bindingSwitchFirst, claudeOnly: true)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Brand.accent)
+                    .controlSize(.small)
+                    .disabled(bindingBusy)
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 10).fill(color.opacity(0.08)))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(color.opacity(0.22)))
     }
 
     private func nodeRow(_ item: NodeItem) -> some View {
@@ -182,7 +246,7 @@ struct NodeBindView: View {
                 .lineLimit(1)
 
             StatusPill(
-                text: item.isResidential ? "住宅合规" : "非住宅",
+                text: item.isResidential ? "代理节点" : "其他策略",
                 color: item.isResidential ? Brand.green : .secondary
             )
 
@@ -209,11 +273,12 @@ struct NodeBindView: View {
             } else {
                 ActionButton(
                     store: store,
-                    actionId: "bind_\(item.name)",
+                    actionId: item.isNow ? "bind_current" : "bind_\(item.name)",
                     title: item.isNow ? "设为绑定" : "切换并绑定",
                     runningTitle: "切换中…",
                     doneTitle: "已切换",
                     prominent: item.isResidential && !item.isBound,
+                    disabled: bindingBusy || !item.isResidential,
                     controlSize: .small
                 ) {
                     store.bindNode(item.name, switchFirst: !item.isNow)

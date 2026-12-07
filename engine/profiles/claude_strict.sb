@@ -1,12 +1,11 @@
 ;
 ; claude_strict.sb —— 「通道锁定」档
 ;
-; daily 的全部内容，加上原版最狠的两条思路，但保留日常可用性：
-;   1. 出网只能走 10808 专属通道 + 内网直连，外网其他出口 kernel 拦截
-;   2. 私钥 / 云凭据 / 钥匙串 / 浏览器 cookie 读不到
-;
-; 与原版 app 的区别：不把整个 $HOME 封死、不把 cwd 挪去 ~/ClaudeWorkspace、
-; 不隐藏 /Applications、不限制本地 dev 端口。日常在 ~/Documents 里干活照旧。
+; 在保留日常工作目录可读性的前提下：
+;   1. 出网严格限制为专属通道代理端口（默认 localhost:10808）及本机系统解析套接字，
+;      阻断直连外网 IP、外网 DNS (*:53)、第三方向代理端口与 /tmp 本地套接字；
+;   2. 封禁私钥 / 云凭据 / 浏览器 cookie / 专属通道配置与守护运行时写入；
+;   3. 封禁硬件指纹、定位/Wi-Fi、LaunchServices 越权拉起与网络枚举工具。
 ;
 ; 用法:
 ;   sandbox-exec -D HOME_DIR="$HOME" -D PROJECT_DIR="$PWD" -f claude_strict.sb -- claude
@@ -14,7 +13,9 @@
 (version 1)
 (allow default)
 
-; ── 1. 硬件指纹 ──────────────────────────────────────────────────
+; ── 1. 硬件指纹与跨进程隔离 ────────────────────────────────────────
+(deny appleevent-send)
+(deny process-info* (target others))
 (deny iokit-get-properties
   (iokit-property "IOPlatformUUID")
   (iokit-property "IOPlatformSerialNumber")
@@ -30,18 +31,16 @@
   (sysctl-name "hw.serialno"))
 (deny nvram*)
 
-; ── 2. 定位 / Wi-Fi ──────────────────────────────────────────────
+; ── 2. 定位 / Wi-Fi / LaunchServices ─────────────────────────────
 (deny mach-lookup
   (global-name-prefix "com.apple.locationd")
   (global-name-prefix "com.apple.CoreLocation")
   (global-name-prefix "com.apple.airportd")
-  (global-name-prefix "com.apple.wifi"))
+  (global-name-prefix "com.apple.wifi")
+  (global-name "com.apple.coreservices.launchservicesd")
+  (global-name "com.apple.lsd.modifydb"))
 
-; ── 3. 私钥与凭据读不到 ──────────────────────────────────────────
-; 原版的做法是「deny 整个 $HOME 再逐个白名单」。这里反过来：
-; 只封真正致命的那几个目录，其余照常，避免工具链大面积炸。
-; ⚠️ 不能封 ~/Library/Keychains —— claude 的 OAuth token 在里面，
-;    封了直接「Not logged in」。原版 profile 也特意把它白名单放行。
+; ── 3. 私钥、凭据与专属通道配置保护 ─────────────────────────────────
 (deny file-read* file-write*
   (subpath (string-append (param "HOME_DIR") "/.ssh"))
   (subpath (string-append (param "HOME_DIR") "/.gnupg"))
@@ -49,39 +48,22 @@
   (subpath (string-append (param "HOME_DIR") "/.kube"))
   (subpath (string-append (param "HOME_DIR") "/.config/gh"))
   (subpath (string-append (param "HOME_DIR") "/.docker/config.json"))
+  (subpath (string-append (param "HOME_DIR") "/.config/alma/claude-channel"))
   (subpath (string-append (param "HOME_DIR") "/Library/Cookies"))
   (subpath (string-append (param "HOME_DIR") "/Library/Messages"))
   (subpath (string-append (param "HOME_DIR") "/Library/Safari"))
-  (subpath (string-append (param "HOME_DIR") "/Library/Application Support/Google/Chrome"))
-  (subpath (string-append (param "HOME_DIR") "/Library/Application Support/Dia"))
-  (subpath (string-append (param "HOME_DIR") "/Library/Application Support/Alma")))
+  (subpath (string-append (param "HOME_DIR") "/Library/Application Support/Google/Chrome")))
+(deny file-write*
+  (subpath (string-append (param "HOME_DIR") "/.local/share/claude-channel")))
 
-; ── 4. 出网：只认专属通道 + 内网 ─────────────────────────────────
-; 这是原版「kernel 层锁死，规则漏了也出不去」那条思路的可搬运版本。
+; ── 4. 出网：仅放行专属通道代理端口与系统解析套接字 ─────────────────────
 (deny network-outbound)
-; 4.1 本机回环全放：专属通道 10808、mihomo 7890、本地 dev server 都在这里
 (allow network-outbound
-  (remote ip "localhost:*"))
-; 4.2 内网端口族：dev5 / NAS / 公司 GitLab / 飞牛
-;     （sandbox 的 remote ip 只认 * 和 localhost，写不了 CIDR，所以按端口放行）
-(allow network-outbound
-  (remote tcp "*:22")
-  (remote tcp "*:2205")
-  (remote tcp "*:7001")
-  (remote tcp "*:8418")
-  (remote tcp "*:5666")
-  (remote tcp "*:5667"))
-; 4.3 DNS：只放 53，QUIC(udp 443) 仍然出不去
-;     ⚠️ 光放 udp:53 不够 —— 解析实际走 mDNSResponder 的 unix socket，
-;     且必须写真实路径 /private/var/run/...，写 /var/run 不生效。
-(allow network-outbound
-  (remote udp "*:53")
-  (remote tcp "*:53")
-  (remote unix-socket (literal "/private/var/run/mDNSResponder")))
+  (remote tcp (string-append "localhost:" (or (param "PROXY_PORT") "10808")))
+  (literal "/private/var/run/mDNSResponder")
+  (literal "/private/var/run/syslog"))
 
 ; ── 5. 网络/系统枚举工具 ────────────────────────────────────────
-; 原版直接 deny exec：netstat / ifconfig / scutil / networksetup …
-; 这些是「顺手摸清你在什么网络、有哪些接口」的现成工具，agent 不需要。
 (deny process-exec
   (literal "/usr/sbin/ioreg")
   (literal "/usr/sbin/system_profiler")
@@ -91,5 +73,6 @@
   (literal "/usr/sbin/ipconfig")
   (literal "/usr/sbin/netstat")
   (literal "/usr/sbin/arp")
+  (literal "/usr/sbin/ndp")
   (literal "/sbin/route")
   (literal "/usr/sbin/systemsetup"))

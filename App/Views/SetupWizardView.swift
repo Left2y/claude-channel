@@ -78,6 +78,9 @@ struct SetupWizardView: View {
             prefill(store.setupCurrent)
             headingFocused = true
         }
+        .onDisappear {
+            request.secret = ""
+        }
         .onChange(of: store.setupCurrent) { prefill($0) }
         .onChange(of: step) { _ in headingFocused = true }
         .onChange(of: error) { errorFocused = $0 != nil }
@@ -108,7 +111,17 @@ struct SetupWizardView: View {
                         SecureField("控制器密钥", text: connectionInput(\.secret), prompt: Text("可留空"))
                             .labelsHidden()
                             .accessibilityLabel("控制器密钥")
-                        Text("留空时会使用此地址已有的钥匙串密钥。若没有保存过密钥，则以无密钥方式连接。新密钥会在核验通过后保存到 macOS 钥匙串。")
+                            .disabled(request.clearSavedSecret)
+                        Toggle("使用无密钥连接，并在保存时清除此地址的旧密钥", isOn: Binding(
+                            get: { request.clearSavedSecret },
+                            set: { value in
+                                request.clearSavedSecret = value
+                                request.secret = ""
+                                discovery = nil
+                                error = nil
+                            }
+                        ))
+                        Text("密钥留空会沿用此地址保存的密钥。新密钥通过核验后写入本机专用凭据文件，仅当前用户可读写。")
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     }
@@ -221,7 +234,10 @@ struct SetupWizardView: View {
 
     private var footer: some View {
         HStack(spacing: 10) {
-            Button("关闭") { dismiss() }
+            Button("关闭") {
+                request.secret = ""
+                dismiss()
+            }
                 .keyboardShortcut(.cancelAction)
                 .disabled(saving)
             if step != .connect {

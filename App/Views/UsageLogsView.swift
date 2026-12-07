@@ -24,13 +24,13 @@ struct UsageLogsView: View {
                     title: "换节点与防漏要点",
                     badge: appVersionLabel.map { ($0, Brand.accent) },
                     desc: """
-                    · 绑定的住宅节点是唯一放行出口；切至非绑定节点时，守护在 1.5 秒内写入 lock.flag 并掐断 10808 通道。
-                    · 出口 IP 随动态住宅轮换，判定以「节点名身份 + claude.ai/cdn-cgi/trace 的 loc=US」为准。
-                    · 网页端建议固定使用「网页安全版」（独立 Chrome Profile + 10808 代理 + 禁用 WebRTC）。
+                    · 通道只放行通过核验的绑定节点。切换后可在「节点换绑」中重新绑定。
+                    · 核验会检查策略组、实际分流链路和出口地区。
+                    · 网页版使用独立 Chrome 配置目录、本机通道代理和非代理 WebRTC 流量限制。
                     · 日常编码点击「打开 Claude Code」，自动核验住宅出口并套用选定 XNU 沙盒档位。
                     """
                 ) {
-                    Text("误打开原版 app 导致 claude 命令失效时，点右侧一键恢复。")
+                    Text("当 claude 包装命令或环境配置异常时，点右侧一键修复恢复。")
                         .font(.system(size: 11))
                         .foregroundColor(.secondary)
                 } action: {

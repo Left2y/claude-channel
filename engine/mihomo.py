@@ -1,6 +1,7 @@
-"""Local Mihomo controller HTTP transport and macOS credential storage."""
+"""Local Mihomo controller HTTP transport and protected credential storage."""
 
 import ctypes
+import fcntl
 import glob
 import http.client
 import ipaddress
@@ -9,6 +10,10 @@ import os
 import re
 import socket
 import stat
+import struct
+import sys
+import tempfile
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import PurePosixPath
 
@@ -24,11 +29,11 @@ _HTTP_ENDPOINT = re.compile(
 _TOKEN = re.compile(r"[!-~]*")
 _KEYCHAIN_SERVICE = b"app.alma.claude-channel-1to1.mihomo-controller"
 _ITEM_NOT_FOUND = -25300  # errSecItemNotFound
-_DUPLICATE_ITEM = -25299  # errSecDuplicateItem
+_SECRET_DIR_DEFAULT = os.path.join(os.path.realpath(os.path.expanduser("~")), ".config", "alma", "claude-channel")
 
 
 def normalize_endpoint(transport, endpoint):
-    """Return the endpoint to persist and use as the Keychain account."""
+    """Return the endpoint to persist and use as the credential key."""
     if transport == "party":
         return ""
     if transport == "unix":
@@ -66,8 +71,79 @@ def _validate_secret(secret):
         raise ControllerError("控制器密钥只能包含可见的 ASCII 字符，不能含空格或换行。")
 
 
+def _secret_path():
+    # Every shipped profile protects this directory, independently of config overrides.
+    return os.path.join(_SECRET_DIR_DEFAULT, ".controller_secret")
+
+
+@contextmanager
+def _secret_lock(path):
+    directory = os.path.dirname(path)
+    if os.path.realpath(directory) != directory:
+        raise ControllerError("控制器密钥目录不能重定向到其他位置。")
+    try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        dfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if os.fstat(dfd).st_uid != os.getuid():
+                raise PermissionError
+            os.fchmod(dfd, 0o700)
+            fd = os.open(".controller_secret.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                         0o600, dir_fd=dfd)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                    raise PermissionError
+                os.fchmod(fd, 0o600)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                yield dfd
+            finally:
+                os.close(fd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        raise ControllerError("无法访问或保护控制器密钥文件，请检查目录权限。") from None
+
+def _read_secret_file(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return {}
+    with os.fdopen(fd, encoding="utf-8") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+            raise ControllerError("控制器密钥文件类型或归属异常。")
+        os.fchmod(stream.fileno(), 0o600)
+        try:
+            data = json.load(stream)
+        except ValueError:
+            raise ControllerError("控制器密钥文件已损坏，请恢复备份。") from None
+    if not isinstance(data, dict):
+        raise ControllerError("控制器密钥文件格式无效。")
+    return data
+
+
+def _write_secret_file(path, data, directory_fd):
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), prefix=".secret-", mode="w",
+                                         encoding="utf-8", delete=False) as stream:
+            tmp = stream.name
+            os.fchmod(stream.fileno(), 0o600)
+            json.dump(data, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+        tmp = None
+        os.fsync(directory_fd)
+    finally:
+        if tmp is not None:
+            os.unlink(tmp)
+
+
 @lru_cache(maxsize=1)
-def _keychain_api():
+def _legacy_keychain_api():
+    """Load the APIs used to migrate this app's legacy generic-password items."""
     try:
         security = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
         core = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
@@ -78,9 +154,7 @@ def _keychain_api():
         for name, args in (
             ("SecKeychainCopyDefault", (ref_out,)),
             ("SecKeychainFindGenericPassword", (ref, size, text, size, text, ctypes.POINTER(size), ref_out, ref_out)),
-            ("SecKeychainAddGenericPassword", (ref, size, text, size, text, size, text, ref_out)),
             ("SecKeychainItemFreeContent", (ref, ref)),
-            ("SecKeychainItemModifyAttributesAndData", (ref, ref, size, text)),
             ("SecKeychainItemDelete", (ref,)),
         ):
             function = getattr(security, name)
@@ -89,48 +163,86 @@ def _keychain_api():
         core.CFRelease.argtypes = (ref,)
         core.CFRelease.restype = None
     except (OSError, AttributeError):
-        raise ControllerError("无法访问 macOS 钥匙串，请在当前 macOS 用户的会话中重试。") from None
+        return None
     return security, core.CFRelease
 
 
-def _check_keychain(status):
-    if status:
-        raise ControllerError(f"无法访问 macOS 钥匙串（错误 {status}），请解锁默认钥匙串并检查访问权限。")
-
-
-def _keychain_item(endpoint):
-    # Both the setup CLI and the per-user LaunchAgent run the same Python
-    # executable. Use the default file-based Keychain and its default item ACL.
-    security, release = _keychain_api()
-    keychain = ctypes.c_void_p()
-    account = endpoint.encode("utf-8") if endpoint else b"party"
-    _check_keychain(security.SecKeychainCopyDefault(ctypes.byref(keychain)))
-    return security, release, keychain, (keychain, len(_KEYCHAIN_SERVICE), _KEYCHAIN_SERVICE, len(account), account)
-
-
-def _load_secret(endpoint):
-    security, release, keychain, query = _keychain_item(endpoint)
-    data = ctypes.c_void_p()
+def _legacy_item(endpoint, *, remove=False):
+    """None means unavailable. Empty means the item is absent or was removed."""
+    api = _legacy_keychain_api()
+    if api is None:
+        return None
+    security, release = api
+    keychain, item, data = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
     size = ctypes.c_uint32()
+    account = endpoint.encode("utf-8") if endpoint else b"party"
     try:
-        status = security.SecKeychainFindGenericPassword(*query, ctypes.byref(size), ctypes.byref(data), None)
+        if security.SecKeychainCopyDefault(ctypes.byref(keychain)) != 0 or not keychain:
+            return None
+        status = security.SecKeychainFindGenericPassword(
+            keychain, len(_KEYCHAIN_SERVICE), _KEYCHAIN_SERVICE, len(account), account,
+            None if remove else ctypes.byref(size), None if remove else ctypes.byref(data), ctypes.byref(item))
         if status == _ITEM_NOT_FOUND:
             return ""
-        _check_keychain(status)
+        if status != 0 or not item:
+            return None
+        if remove:
+            return "" if security.SecKeychainItemDelete(item) in (0, _ITEM_NOT_FOUND) else None
         try:
-            secret = ctypes.string_at(data, size.value).decode("ascii")
+            secret = ctypes.string_at(data, size.value).decode("ascii") if data else ""
         except UnicodeError:
-            raise ControllerError("钥匙串中的控制器密钥格式无效，请重新保存。") from None
+            raise ControllerError("旧控制器密钥格式无效，请重新设置。") from None
         _validate_secret(secret)
         return secret
     finally:
         if data:
             security.SecKeychainItemFreeContent(None, data)
-        release(keychain)
+        if item:
+            release(item)
+        if keychain:
+            release(keychain)
 
 
-def save_secret(endpoint, secret):
-    """Store a credential in the user's Keychain, or delete it for an empty string."""
+def _load_secret(endpoint):
+    path = _secret_path()
+    with _secret_lock(path) as directory_fd:
+        store = _read_secret_file(path)
+        if endpoint in store:
+            entry = store[endpoint]
+            secret = entry.get("secret") if isinstance(entry, dict) else entry
+            _validate_secret(secret)
+            return secret
+        secret = _legacy_item(endpoint)
+        if secret is None:
+            return ""  # Retry on the next lookup if the Keychain was unavailable.
+        store[endpoint] = {"secret": secret, "retired": False}
+        _write_secret_file(path, store, directory_fd)
+        return secret
+
+
+def retire_legacy_secret(endpoint):
+    """Called only after an explicit upgrade has switched the active services."""
+    path = _secret_path()
+    with _secret_lock(path) as directory_fd:
+        store = _read_secret_file(path)
+        if endpoint not in store:
+            return False
+        entry = store[endpoint]
+        if isinstance(entry, dict) and entry.get("retired") is True:
+            return True
+        secret = entry.get("secret") if isinstance(entry, dict) else entry
+        _validate_secret(secret)
+        store[endpoint] = {"secret": secret, "retired": False}
+        _write_secret_file(path, store, directory_fd)
+        if _legacy_item(endpoint, remove=True) is None:
+            return False
+        store[endpoint]["retired"] = True
+        _write_secret_file(path, store, directory_fd)
+        return True
+
+
+def save_secret(endpoint, secret, *, publish=None):
+    """Store a credential in the protected 0600 secret file, or delete it for an empty string."""
     _validate_secret(secret)
     if endpoint == "":
         transport = "party"
@@ -139,29 +251,90 @@ def save_secret(endpoint, secret):
     else:
         transport = "http"
     endpoint = normalize_endpoint(transport, endpoint)
-    security, release, keychain, query = _keychain_item(endpoint)
-    item = ctypes.c_void_p()
-    try:
-        if secret:
-            data = secret.encode("ascii")
-            status = security.SecKeychainAddGenericPassword(*query, len(data), data, None)
-            if status != _DUPLICATE_ITEM:
-                _check_keychain(status)
-                return
-        status = security.SecKeychainFindGenericPassword(*query, None, None, ctypes.byref(item))
-        if not secret and status == _ITEM_NOT_FOUND:
-            return
-        _check_keychain(status)
-        if secret:
-            _check_keychain(security.SecKeychainItemModifyAttributesAndData(item, None, len(data), data))
-        else:
-            status = security.SecKeychainItemDelete(item)
-            if status != _ITEM_NOT_FOUND:
-                _check_keychain(status)
-    finally:
-        if item:
-            release(item)
-        release(keychain)
+    path = _secret_path()
+    with _secret_lock(path) as directory_fd:
+        original = _read_secret_file(path)
+        updated = dict(original)
+        updated[endpoint] = {"secret": secret, "retired": False}
+        _write_secret_file(path, updated, directory_fd)
+        if publish is not None:
+            try:
+                publish()
+            except BaseException:
+                # Preserve an unknown/unmigrated item as absent, distinct from a deletion.
+                _write_secret_file(path, original, directory_fd)
+                raise
+
+
+def _party_app_pid(path):
+    match = re.fullmatch(rf"/(?:private/)?tmp/mihomo-party-{os.getuid()}-([1-9][0-9]{{0,9}})\.sock", path)
+    if not match or int(match[1]) > 2**31 - 1:
+        return None
+    return int(match[1])
+
+
+@lru_cache(maxsize=1)
+def _proc_pidpath():
+    fn = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidpath
+    fn.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+    fn.restype = ctypes.c_int
+    return fn
+
+
+def _process_path(pid):
+    buf = ctypes.create_string_buffer(4096)  # PROC_PIDPATHINFO_MAXSIZE
+    if _proc_pidpath()(pid, buf, len(buf)) <= 0:
+        raise PermissionError("无法读取 Clash Party 控制器的进程身份。")
+    return os.fsdecode(buf.value)
+
+
+def _verify_unix_socket(path):
+    """Allow user sockets and the privileged Clash Party service socket for this login."""
+    my_uid = os.getuid()
+    linfo = os.lstat(path)
+    if stat.S_ISLNK(linfo.st_mode) and linfo.st_uid != my_uid:
+        raise PermissionError("拒绝跟随非当前用户拥有的 Mihomo 控制器套接字符号链接。")
+    info = os.stat(path)
+    if not stat.S_ISSOCK(info.st_mode):
+        raise OSError("指定路径不是 Unix 套接字。")
+    if info.st_uid != my_uid:
+        if not (sys.platform == "darwin" and info.st_uid == 0 and stat.S_ISSOCK(linfo.st_mode)
+                and _party_app_pid(path) is not None):
+            raise PermissionError("Mihomo 套接字不属于当前用户或其 Clash Party 特权服务。")
+    return info
+
+
+def _verify_unix_peer(sock, path, owner):
+    if sys.platform == "darwin":
+        uid, gid = ctypes.c_uint(), ctypes.c_uint()
+        if ctypes.CDLL(None).getpeereid(sock.fileno(), ctypes.byref(uid), ctypes.byref(gid)) != 0:
+            raise PermissionError("无法核验 Mihomo Unix 套接字对端身份。")
+        peer_uid = uid.value
+    elif hasattr(socket, "SO_PEERCRED"):
+        credentials = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII"))
+        _, peer_uid, _ = struct.unpack("iII", credentials)
+    else:
+        raise PermissionError("系统不支持 Unix 套接字对端身份核验。")
+    if peer_uid != owner:
+        raise PermissionError("Mihomo 控制器进程身份与套接字所有者不一致。")
+    if peer_uid == os.getuid():
+        return
+
+    # Privileged mode names the socket after the login UID and the frontend PID.
+    # Verify the connected peer before sending even the first HTTP request.
+    app_pid = _party_app_pid(path)
+    if sys.platform != "darwin" or peer_uid != 0 or app_pid is None:
+        raise PermissionError("Mihomo Unix 套接字对端不属于当前用户。")
+    os.kill(app_pid, 0)  # The frontend must be accessible to this login.
+    app_path = _process_path(app_pid)
+    app_suffix = ".app/Contents/MacOS/Clash Party"
+    if not app_path.endswith(app_suffix):
+        raise PermissionError("套接字未关联运行中的 Clash Party。")
+    peer_pid = sock.getsockopt(0, 2)  # Darwin SOL_LOCAL, LOCAL_PEERPID
+    core_path = _process_path(peer_pid)
+    sidecar = os.path.join(os.path.dirname(os.path.dirname(app_path)), "Resources", "sidecar")
+    if os.path.dirname(core_path) != sidecar or os.path.basename(core_path) not in ("mihomo", "mihomo-alpha", "mihomo-smart"):
+        raise PermissionError("套接字对端并非该 Clash Party 安装包内的 Mihomo 核心。")
 
 
 class _UnixHTTPConnection(http.client.HTTPConnection):
@@ -170,10 +343,12 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
         self.path = path
 
     def connect(self):
+        info = _verify_unix_socket(self.path)
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             sock.settimeout(self.timeout)
             sock.connect(self.path)
+            _verify_unix_peer(sock, self.path, info.st_uid)
         except BaseException:
             sock.close()
             raise
@@ -183,7 +358,12 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
 def _party_candidates(cfg):
     override = os.environ.get("MIHOMO_SOCK")
     if override:
-        yield override
+        try:
+            _verify_unix_socket(override)
+        except (TimeoutError, socket.timeout, OSError):
+            pass
+        else:
+            yield override
     pattern = cfg.get("sock_glob") or _PARTY_GLOB
     if not isinstance(pattern, str):
         raise ControllerError("Clash Party 控制器的套接字搜索路径无效，请检查配置。")
@@ -192,11 +372,10 @@ def _party_candidates(cfg):
         if path == override:
             continue
         try:
-            info = os.stat(path)
-        except OSError:
+            info = _verify_unix_socket(path)
+        except (TimeoutError, socket.timeout, OSError):
             continue
-        if stat.S_ISSOCK(info.st_mode):
-            candidates.append((info.st_mtime_ns, path))
+        candidates.append((info.st_mtime_ns, path))
     for _, path in sorted(candidates, reverse=True):
         yield path
 
@@ -208,7 +387,7 @@ def _connect_party(cfg, timeout):
         conn = _UnixHTTPConnection(path, timeout)
         try:
             conn.connect()
-        except (OSError, ValueError):
+        except (TimeoutError, socket.timeout, OSError, ValueError):
             continue
         return conn
     raise ControllerError("无法连接 Clash Party 控制器，请启动 Clash Party 并检查套接字权限。")
@@ -251,7 +430,7 @@ def request(cfg, method, path, body=None, timeout=4.0, secret=None):
     try:
         if secret is None and transport == "http":
             secret = _load_secret(endpoint)
-        if secret:
+        if secret and transport == "http":
             headers["Authorization"] = "Bearer " + secret
         try:
             conn.request(method, path, body=data, headers=headers)
@@ -261,8 +440,10 @@ def request(cfg, method, path, body=None, timeout=4.0, secret=None):
                 if not 200 <= response.status < 300:
                     raise ControllerError(f"Mihomo 控制器返回 HTTP {response.status}，请检查端点和当前配置。")
                 raw = response.read()
-        except TimeoutError:
+        except (TimeoutError, socket.timeout):
             raise ControllerError("连接或读取 Mihomo 控制器超时，请确认客户端正在运行后重试。") from None
+        except PermissionError as exc:
+            raise ControllerError(str(exc) or "拒绝访问 Mihomo 控制器，请检查套接字归属与权限。") from None
         except (OSError, http.client.HTTPException):
             raise ControllerError("无法与 Mihomo 控制器通信，请检查客户端、控制器地址和访问权限。") from None
     finally:

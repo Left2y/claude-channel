@@ -1,15 +1,12 @@
-# Claude 专属通道 · mihomo 1:1 复刻 —— 实现规格
+# Claude 专属通道 · Mihomo 实现规格
 
-原版：`/Applications/Claude 专属通道.app` v3.4（`app.claudechannel.suite`，ad-hoc 签名，无公证）
-原版源码参照：`upstream-ref/`（bundle 内 `Resources/Payload/` 原样拷贝，可直接 diff）
-
-本文件的每一条都对应原版的具体文件/函数，**实现时以 `upstream-ref/` 为准**，不要按想象改写。
+本项目使用 SwiftUI、本机 Mihomo 控制器和 macOS Seatbelt 实现专属通道。`upstream-ref/` 保存了原版应用 v3.4 的历史对照材料，授权状态见 `HANDOFF.md`。构建使用 `App/`、`engine/`、`daemon/` 及本项目的图标生成器。
 
 ---
 
-## 1. 原版构成（实测）
+## 1. 原版行为对照（历史记录）
 
-| 文件 | 作用 | 移植策略 |
+| 原版文件 | 作用 | 最初移植方案（现行实现见下节） |
 |---|---|---|
 | `claude_ip_guard.py`（1421 行 / 34 个函数） | 守护进程：状态机 + 处置 | **保留骨架，替换 6 个数据源函数** |
 | `claude_cli_sandbox.sh`（267 行） | `claude` CLI 包装器，fail-closed + sandbox-exec | 保留逻辑，修二进制发现路径 |
@@ -44,7 +41,7 @@ else:
 
 ---
 
-## 2. mihomo 数据源映射（替换点）
+## 2. Mihomo 守护实现
 
 | 原版函数 | mihomo 版实现 |
 |---|---|
@@ -54,16 +51,14 @@ else:
 | `bootstrap_xray_if_needed()` / `boot_xray.pid` / `check_boot_xray_handoff()` | **删除**（进程归 Clash Party 管） |
 | `ensure_v2rayn_routing_template()` / `locked_rules.json` | 只读检查 mihomo 现行配置是否覆盖 claude / anthropic / stripe 域名 + 遥测阻断；缺失只在 UI 报警，不自动改 |
 | `auto_heal_residential_protocol()` | **删除**（协议由 mihomo 决定） |
-| `terminate_claude_sessions()` | **保留原样**（同样 pgrep pattern：`Claude.app` / `claude-web-profile` / `@anthropic-ai/claude-code` / `anthropic\.claude-code.*/claude`） |
-| `enforce_sandboxed_claude_desktop()` | **保留**（`/Applications/Claude.app` 不存在时 no-op） |
-| `apply_sandboxed_shipit_update()` | **保留** |
-| `enforce_claude_code_ide_guard()` | **保留**，但 `claude` 软链指向 `originals/claude` 记录的**真实 npm 原生二进制**，不是 `~/.local/share/claude/versions` |
+| `terminate_claude_sessions()` | 守护在锁定时检查当前用户的 Claude 进程，演练模式跳过终止操作。 |
+| `enforce_sandboxed_claude_desktop()` | 使用本项目的 Desktop profile、回环代理和用户目录参数启动已安装的桌面应用。 |
+| `apply_sandboxed_shipit_update()` | 更新规则独立编译检查。用户通过 Claude 官方安装流程更新桌面应用。 |
+| `enforce_claude_code_ide_guard()` | 记录并接管当前用户的 CLI / IDE 启动入口，关闭守护时恢复。 |
 | `write_status()` | **保留同格式** `{"unlocked":bool,"masked_outbound":str,"updated_at":int}` |
 | `mask_ip()` / `log()` / `port_open()` / `notify_user()` | 保留 |
 
-**唯一做不到 1:1 的地方**：原版由 Xray 规则在**系统全局**阻断 claude 域名（其它站点仍走新节点）。
-mihomo 不支持运行时增删规则。等效替代 = 10808 桥 fail-closed（覆盖所有经通道的进程）
-+ 静态规则检查（保证 claude 域名本来就锁在 Claude 组）。这一点必须在 UI 和文档里写明。
+保护范围是经本机桥接端口的连接。桥检查实际代理链，并在核验失败时拒绝新连接、关闭现有隧道。规则监控另外报告用户当前 Mihomo 配置中的已知偏差与待核验项。
 
 ---
 
@@ -72,16 +67,17 @@ mihomo 不支持运行时增删规则。等效替代 = 10808 桥 fail-closed（�
 ```
 ~/.config/alma/claude-channel/
   config.json          # group / bound_node / bound_ip / listen_port / upstream / tz / lang / sandbox_profile
-  channel_config.json  # 原版同名文件的等价物（residential_index_id → bound_node）
+  .controller_secret   # 按 HTTP 控制端点保存密钥，文件 0600、目录 0700
 ~/.local/share/claude-channel/
   status.json          # 原版契约：{unlocked, masked_outbound, updated_at}
+  channel_config.json  # 启动包装器所需的参数快照
   state.json           # 富状态（现有 channel.py 已在写）
   lock.flag            # 存在 = 锁死
   guard.log            # 守护日志（1MB 轮转，同原版）
   originals/claude     # 记录被接管前的 claude 真实路径，用于还原
 ```
 
-守护进程启动方式：LaunchAgent `app.alma.claude-channel-guard`，参数 `<python> claude_ip_guard.py`。
+LaunchAgent `app.alma.claude-channel-guard` 使用已探测的 Python 运行守护脚本，脚本和运行数据位于当前用户的私有目录。
 
 ---
 
@@ -91,10 +87,10 @@ mihomo 不支持运行时增删规则。等效替代 = 10808 桥 fail-closed（�
 - 状态灯 + 标题「Claude 专属通道」
 - 通道状态：`住宅专线 · 通道可用` / `通道未启动` / `已拦截 · 非住宅出口`
 
-### 七项核验（原版 `全链路七项安全穿透实时逐项核验`）
-1. **桌面端 XNU 零信任沙盒** — 跑 `claude_desktop` 自检（`SB_ZERO_TRUST_OK`），Claude.app 未装则显示「未安装」
-2. **IDE 沙盒** — 跑 `claude_code_ide` 自检（`IDE_SB_OK`）
-3. **更新沙盒（ShipIt）** — `claude_updater.sb` 存在且签名核验函数就绪
+### 七项核验
+1. **桌面端沙盒** — 指定用户目录并编译桌面规则 `claude_desktop.sb`，另行报告桌面应用安装状态。
+2. **IDE 沙盒** — 在规则内启动短生命周期探针检查隔离效果。
+3. **更新沙盒** — 实际编译 `claude_updater.sb`。
 4. **住宅出口实时核验** — `claude.ai/cdn-cgi/trace` 比对绑定节点
 5. **Stripe 收银台链路** — `js.stripe.com/v3/` 经通道可达
 6. **遥测阻断（Sentry / Statsig / Segment）** — 检查 mihomo 规则是否含 6 个遥测域名的 REJECT
@@ -108,8 +104,8 @@ mihomo 不支持运行时增删规则。等效替代 = 10808 桥 fail-closed（�
 - 通道监听状态 + 「启动 / 停止」
 
 ### 时区
-- 美东/美中/美山/美西 → 写 `config.json.target_timezone`（只影响通道内进程）
-- 「同步到 macOS 系统时区」按钮（原版行为：`osascript ... with administrator privileges` 改 `/etc/localtime`），必须二次确认
+- 美东/美中/美山/美西 → 保存已通过系统时区库校验的 `config.json.tz`，作用于通道内进程。
+- 「同步到 macOS 系统时区」会验证所选标识，经系统管理员授权后调用 `systemsetup -settimezone`。
 
 ### 清理（原版三档，全部二次确认）
 - 网页安全版数据（Chrome profile 目录）
@@ -117,13 +113,13 @@ mihomo 不支持运行时增删规则。等效替代 = 10808 桥 fail-closed（�
 - 运行缓存与遥测残留
 
 ### 启动
-- **打开 Claude Code** → 终端里 `claude_ip_guard` 包装器（先核验再 sandbox-exec）
-- **网页安全版** → Chrome 独立 profile + `--proxy-server=socks5h://127.0.0.1:10808` +
-  `--accept-lang=en-US,en --disable-webrtc --webrtc-ip-handling-policy=disable_non_proxied_udp --proxy-bypass-list=<-loopback>`（原版 flags 原样）
-- **桌面版** → Claude.app 不存在时提示「请先安装」
+- **Claude Code** 经引擎核验后在终端启动，首次使用可能需要授权应用控制终端。
+- **网页安全版** 使用 Chrome 独立配置、专属 SOCKS 监听地址、主机解析限制与 WebRTC 代理设置。
+- **桌面版** 调用 `open-desktop`，要求绑定有效、通道在运行，并通过 Desktop profile 启动 Claude。
 
 ### 小火箭
 - 生成 `.conf` + 展示节点正则（按当前订阅的真实节点名）+ 导出到 `~/Downloads`
+- 用户开启局域网分享后生成临时会话地址，离开页面时停止监听。分享使用 HTTP，适用于可信局域网。
 
 ### 日志
 - 尾部 9 行 `guard.log`
@@ -153,7 +149,8 @@ mihomo 不支持运行时增删规则。等效替代 = 10808 桥 fail-closed（�
 ## 7. v3.1 接入本机 Mihomo
 
 - 「接入本机 Mihomo」读取运行中核心的版本、混合代理端口和策略组。Clash Party 使用自动发现的 Unix socket。Clash Verge Rev 使用设置里的「外部控制」。其他客户端可填本机 HTTP 地址或 Unix socket 路径。
-- 需要规则模式、本机混合代理端口和一个可以手动选择实际节点的策略组。用户在自己的客户端选好节点。应用只读客户端配置，保存的是本应用的控制端点、端口及绑定。HTTP 控制密钥按端点保存在当前用户的 macOS 钥匙串。
+- Clash Party 特权服务模式会以 root 身份运行 Mihomo。连接此类 Unix 控制器时，应用匹配当前用户专属的套接字名，并在发送请求前核对内核报告的对端 UID、PID 以及同一 Clash Party 安装包内的核心路径。
+- 需要规则模式、回环混合代理端口和一个可以手动选择实际节点的策略组。应用保存控制端点、端口与绑定，在受项目沙盒保护的 `.controller_secret` 中按端点保存 HTTP 控制密钥。升级时支持读取旧版钥匙串凭据。
 - 保存前，向导核验 `claude.ai`、`api.anthropic.com`、`js.stripe.com` 三条实际连接的策略组和最终节点，并检查 `claude.ai` 的美国出口。节点名称只用于推荐。控制器断开或节点变化时，桥关闭已有隧道并拒绝新连接，恢复后重新核验。
 - 请求经 `10808` 进入桥后，桥等待 Mihomo 报告上游连接的代理链。代理链缺失或不经过绑定策略组与节点时，桥拒绝转发上层数据。保护范围是经本桥的流量。
 - 保存设置会启动专属通道。CLI / IDE 接管仍由用户开启「IP 防漏守护」。v3.0 已开启守护的用户升级时，通过界面重新启用一次以更新守护资源。
@@ -162,4 +159,48 @@ mihomo 不支持运行时增删规则。等效替代 = 10808 桥 fail-closed（�
 
 - 路由合规度按 HTTPS 目标端口 `443` 审计。前置规则需要运行时条件且可能改变目标时显示「待核验」；候选规则和确定匹配指向同一目标时，显示可确认的目标。
 - 「异常」只显示已确定的目标偏差。「仅观察」的共享域名不计入合规度。向导与桥接仍依据实际连接的代理链核验。
+- 「规则监控 → 遥测」单独列出 `http-intake.logs.us5.datadoghq.com`，可核对当前 Mihomo 对该主机的 HTTPS 路由目标。
 - 回归测试：`PYTHONPATH=engine /usr/bin/python3 -B -m unittest discover -s tests`。
+
+## 9. 开发机专用工作台配置记录
+
+以下为开发机曾按项目配置的工具与服务。公共安装包只包含应用运行所需的资源。Ego Lite 授权允许宿主进程操作浏览器和运行 Node.js，使用该宿主进程的文件、网络和进程权限。
+
+- 本机给工作台项目授权了 TCP 回环端口 `8139`–`8148`。`8140` 是共享工作台，离线测试可使用 `8141`–`8148`。已运行的 Claude Code 进程需要退出后重新打开会话，才能加载新增端口。
+- `tools/claude-workbench-browser` 使用临时 Chrome 配置渲染固定的工作台地址。默认输出 DOM，`--screenshot` 在当前目录生成 `workbench-8140.png`。安装到 PATH 后即可从沙盒会话运行。
+- `claude-workbench-ego` 通过本机用户的 `app.alma.claude-workbench-ego` LaunchAgent 操作 Ego Lite 的工作台标签页，限定地址 `http://127.0.0.1:8140/`。支持 `open`、`snapshot`、`click @编号`、`fill @编号 "内容"`、`enter @编号`、`screenshot` 和 `close`。截图输出 PNG，例如 `claude-workbench-ego screenshot > workbench-8140.png`。
+- `tools/claude-workbench-ego` 同时提供用户命令和 `--serve` 模式。LaunchAgent 以当前登录用户运行服务，沙盒仅连接 `~/.local/share/claude-channel/workbench-ego.sock`。仅允许预设的页面操作。需要从 Orca 重新打开 Claude Code 进程以加载新增的沙盒规则。
+- 本机「工作台更新」工作区已在项目权限里开放 Ego Lite。脚本由 Ego Lite 进程执行，使用该浏览器进程的权限。
+- `tools/workbench-live-proxy.py` 是本机工作台真实上游测试代理。以当前用户从沙盒外运行脚本，沙盒内的 Node 可通过 `https_proxy=http://127.0.0.1:8443` 和 `--use-env-proxy` 使用它。当前本机通过 `app.alma.workbench-live-proxy` LaunchAgent 常驻。代理只监听回环地址，并仅接受 Crossref 和阿里云百炼的 HTTPS 连接。
+- 本机的 `mahimahi` 是 Orca linked worktree。它的 `.git` 指向工作目录之外的 Git 元数据。项目权限可为该工作区提供外置元数据读取权限，支持 `git status`、`git diff`、`git log` 和 `git show`。
+- 本机工作台已授予 macOS `login.keychain-db` 和钥匙串保存时生成的同目录临时文件的写权限。macOS 钥匙串权限作用于整个登录数据库，登录授权仍由用户完成。
+
+## 10. v3.2.0 项目权限与诊断
+
+- 「项目权限」按启动目录管理 CLI / IDE 守护沙盒的授权。保存与撤销影响下一次启动的 Claude。全新安装需先启用「IP 防漏守护」加载规则。
+- 支持外置 Git 元数据只读访问、Ego Lite 原生命令、登录钥匙串写入与额外 TCP 回环端口。Git 支持 `linked worktree` 根目录。不同项目的授权按解析后的路径区分。额外端口只能用于本机回环连接，已知上游代理、控制器和专属通道端口不可添加。
+- `python3 engine/channel.py doctor --json --project /path/to/project` 检查 Mihomo 控制器、桥状态和 Claude、Anthropic、Stripe 的实际路由，并在临时子进程验证项目沙盒。可区分端口被拦和服务未监听。钥匙串探测不写入或读取用户凭据。Ego 检查报告 CLI 和安装包的访问，浏览器操作需要单独验证。
+- `permissions list` 列出保存的项目。`permissions get --project /path/to/project` 查看已保存授权。`permissions set` 替换所选项目的全部托管授权，支持 `--git-read`、`--ego`、`--keychain-write` 和 `--ports 8140,8148`。省略全部授权选项可撤销该项目。
+
+## 11. 构建与分发
+
+- 目标为 Apple Silicon、macOS 13 及以上。应用探测 Homebrew、python.org 和已安装的 Apple 开发工具提供的 Python 3。无可用解释器时在界面显示安装提示。
+- `build.sh` 按文件清单打包，使用临时目录生成图标和磁盘映像。运行时只携带本项目引擎、守护、检查程序和五个 Seatbelt 配置。
+- 默认本机构建使用 Hardened Runtime 和 ad-hoc 签名。`SIGN_IDENTITY` 指定 Developer ID Application 身份，`NOTARIZE_PROFILE` 指定 `notarytool` 钥匙串配置。两者齐备时构建流程签名应用与 DMG，提交 Apple 公证并装订、验证 DMG 票据。
+- 对外发布前将审核过的源码与测试提交到 Git，再从该提交构建、挂载并复验最终 DMG，将标签和 SHA-256 对应到该提交与产物。
+
+## 12. v3.3.0 保护范围与运行证据
+
+- 「安全自检」提供规则与目录、客户端连接、组件版本和原有七项核验。`python3 -B engine/channel.py evidence --json` 读取当前快照。指定 `--project <目录>` 可核对另一个项目；没有默认工作区时仍可读取组件与连接记录。
+- CLI / IDE 目录权限针对新启动的规则探针。「规则与目录」默认使用守护 CLI / IDE 全量隔离规则，也可选择启动中心当前档位。CLI 支持 `--profile paranoid|strict|daily|off`。项目诊断查看守护档位，已有会话保留启动时的规则。
+- 客户端记录按 Claude Code / IDE、专用 Chrome 和 Claude Desktop 分开显示。桥在核对绑定策略组、节点并收到上游连接成功响应后，通过连接归属和客户端签名识别访问 `claude.ai` 或 `api.anthropic.com` 的 HTTPS 隧道。读取报告时，同一桥进程和配置下最近 5 分钟的有效样本显示为近期观测，其余已保存样本显示为历史。短连接可能在归属核验前结束，没有证据时保留未观测状态。每种客户端只保存一个采样时间及匹配所需字段，不记录目的 URL、请求正文或出口 IP。
+- 组件页核对应用包、已安装副本和活动服务。旧服务没有可核对的运行标识时显示未知；更新 App 后仍需关注当前用户守护与后台桥实际使用的版本。
+
+## 13. v3.3.1 规则监控
+
+近五分钟趋势用绿色实线表示放行、橙色虚线表示拦截，按每五秒的计数独立绘制平滑曲线。横轴显示 24 小时时分。域名表按控件所需宽度将筛选、搜索与排序放在一行或两行。
+
+## 14. v3.3.2 节点换绑
+
+- 「切换并绑定」核验失败时尝试恢复 Mihomo 策略组切换前的选择，保留原绑定。检测到策略组已在外部变更时保留其当前选择。
+- 当 `claude.ai` 和 `api.anthropic.com` 均通过、只有 `js.stripe.com` 未通过时，可在已确认运行同版本桥的情况下显式选择「仅换绑 Claude」。该操作保留原付款分流规则与逐连接核验策略。走错组的请求仍会被拒绝。首次接入向导继续要求三个域名全部通过。

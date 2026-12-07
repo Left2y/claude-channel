@@ -27,8 +27,22 @@ struct SetupRequest: Encodable {
     var transport: SetupTransport = .party
     var endpoint = ""
     var secret = ""
+    var clearSavedSecret = false
     var group = ""
     var node = ""
+
+    private enum CodingKeys: String, CodingKey { case transport, endpoint, secret, group, node }
+
+    func encode(to encoder: Encoder) throws {
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(transport, forKey: .transport)
+        try fields.encode(endpoint, forKey: .endpoint)
+        if transport == .http && (clearSavedSecret || !secret.isEmpty) {
+            try fields.encode(clearSavedSecret ? "" : secret, forKey: .secret)
+        }
+        try fields.encode(group, forKey: .group)
+        try fields.encode(node, forKey: .node)
+    }
 }
 
 struct SetupResponse: Decodable, Equatable {
@@ -74,6 +88,7 @@ enum AppTab: Int, CaseIterable, Identifiable {
     case wipe = 2
     case rocket = 3
     case security = 4
+    case projectPermissions = 7
     case routes = 5
     case usage = 6
 
@@ -86,6 +101,7 @@ enum AppTab: Int, CaseIterable, Identifiable {
         case .wipe: return "数据清理"
         case .rocket: return "手机小火箭"
         case .security: return "安全自检"
+        case .projectPermissions: return "项目权限"
         case .routes: return "规则监控"
         case .usage: return "使用指南"
         }
@@ -98,6 +114,7 @@ enum AppTab: Int, CaseIterable, Identifiable {
         case .wipe: return "trash"
         case .rocket: return "qrcode"
         case .security: return "waveform.path.ecg"
+        case .projectPermissions: return "folder.badge.gearshape"
         case .routes: return "point.3.connected.trianglepath.dotted"
         case .usage: return "doc.text"
         }
@@ -109,7 +126,8 @@ enum AppTab: Int, CaseIterable, Identifiable {
         case .nodes: return "更换住宅节点后自动改绑唯一放行出口"
         case .wipe: return "会话数据与设备指纹的直接抹除"
         case .rocket: return "局域网扫码一键导入与住宅防漏分流"
-        case .security: return "全链路七项安全穿透实时逐项核验"
+        case .security: return "通道核验、客户端连接与沙盒权限"
+        case .projectPermissions: return "按目录配置 Claude 沙盒权限并运行诊断"
         case .routes: return "Claude 域名分流校验与每 5 秒实时流量监测"
         case .usage: return "换节点养号要点与双源实时日志控制台"
         }
@@ -157,12 +175,48 @@ struct ChannelStatus: Decodable {
     var channelRunning: Bool?
     var boundNode: String?
     var tz: String?
+    var tzValid: Bool?
     var locked: Bool?
     var lockReason: String?
     var guardRunning: Bool?
     var watchRunning: Bool?
     var watchPid: Int?
     var desktopInstalled: Bool?
+
+    var validatedTimezone: String? {
+        guard tzValid == true, let tz, ChannelStore.isValidTimezone(tz) else { return nil }
+        return tz
+    }
+
+    var loopbackEndpoint: String? {
+        guard let listen, let colon = listen.lastIndex(of: ":"),
+              let port = UInt16(listen[listen.index(after: colon)...]), port > 0 else { return nil }
+        switch listen[..<colon] {
+        case "127.0.0.1": return "127.0.0.1:\(port)"
+        case "::1", "[::1]": return "[::1]:\(port)"
+        default: return nil
+        }
+    }
+
+    var canLaunch: Bool {
+        ok == true && channelRunning == true && locked != true && boundNode?.isEmpty == false && node == boundNode
+            && validatedTimezone != nil && loopbackEndpoint != nil
+    }
+}
+
+struct DirectoryAccess: Decodable {
+    let read: Bool?
+    let write: Bool?
+
+    var display: String {
+        switch (read, write) {
+        case (true, true): return "可读写"
+        case (true, false): return "只读"
+        case (false, true): return "只写"
+        case (false, false): return "均受限"
+        default: return "未确认"
+        }
+    }
 }
 
 struct CheckItem: Decodable, Identifiable {
@@ -170,13 +224,61 @@ struct CheckItem: Decodable, Identifiable {
     var title: String
     var state: String
     var detail: String
+    var label: String?
+    var current: DirectoryAccess?
+    var baseline: DirectoryAccess?
     var id: String { key }
+}
+
+struct ProjectPermission: Decodable, Identifiable {
+    let path: String
+    let gitRead: Bool
+    let ego: Bool
+    let keychainWrite: Bool
+    let ports: [Int]
+
+    var id: String { path }
+
+    var hasGrants: Bool {
+        gitRead || ego || keychainWrite || !ports.isEmpty
+    }
+}
+
+struct ProjectPermissionsResponse: Decodable {
+    let ok: Bool
+    let error: String?
+    let projects: [ProjectPermission]?
+    let activePolicy: Bool?
+    let project: ProjectPermission?
+}
+
+struct ProjectDoctorResponse: Decodable {
+    let ok: Bool
+    let error: String?
+    let project: String?
+    let profile: String?
+    let items: [CheckItem]?
+    let policy: [CheckItem]?
+}
+
+struct EvidenceReport: Decodable {
+    let ts: Int
+    let profile: String
+    let project: String?
+    let clients: [CheckItem]
+    let components: [CheckItem]
+    let policy: [CheckItem]
 }
 
 struct CheckReport: Decodable {
     var ts: Int?
     var items: [CheckItem]
     var error: String?
+
+    var passed: Bool {
+        error == nil && Set(items.map(\.key)) == Set(securityCheckTitles.keys)
+            && items.allSatisfy { ["ok", "na", "off"].contains($0.state) }
+    }
 }
 
 struct NodeItem: Decodable, Identifiable {
@@ -196,6 +298,15 @@ struct NodeList: Decodable {
     var all: [String]
     var items: [NodeItem]?
     var error: String?
+}
+
+struct NodeBindResult: Decodable {
+    let ok: Bool
+    let error: String?
+    let rollback: String?
+    let stripeWarning: String?
+    let canBindClaudeOnly: Bool?
+    let bridgeUpdateRequired: Bool?
 }
 
 enum RouteAuditStatus: String, Decodable {
@@ -264,24 +375,24 @@ struct RouteReport: Decodable {
     var history: [HistoryBucket]?
 }
 
-// MARK: - 原版七项文案（逐字取自二进制字符串表）
+// MARK: - 安全核验项默认文案
 
-let originalCheckTitles: [String: String] = [
-    "desktop_sandbox": "桌面端 XNU 零信任白名单沙盒（六维穿透核验）",
-    "ide_sandbox": "Claude Code / IDE 编程内核沙盒护盾",
-    "updater_sandbox": "离线自动更新沙盒（ShipIt 无特权接管）",
-    "egress": "Claude 专属住宅出口实时核验",
-    "stripe": "Stripe 订阅收银台住宅链路",
-    "telemetry": "遥测与指纹上报阻断（Sentry / Statsig / Segment）",
-    "cli_takeover": "CLI + IDE 沙盒已接管",
+let securityCheckTitles: [String: String] = [
+    "desktop_sandbox": "桌面端 Seatbelt 沙盒配置核验",
+    "ide_sandbox": "Claude Code / IDE 沙盒规则核验",
+    "updater_sandbox": "更新器沙盒配置核验",
+    "egress": "绑定出口实时核验",
+    "stripe": "Stripe 支付域名通道核验",
+    "telemetry": "遥测域名阻断规则检查",
+    "cli_takeover": "CLI 与 IDE 沙盒包装接管状态",
 ]
 
-let originalCheckSubtitles: [String: String] = [
-    "desktop_sandbox": "已隐身微信/QQ/v2rayN 应用与进程、封死 zh-Hans-CN 全局语言、主目录与 7890 端口",
-    "ide_sandbox": "已封死 IOKit 主板序列号/UUID/MAC、ioreg 探针、微信/代理目录与非住宅启动",
-    "updater_sandbox": "核验 Anthropic 官方签名后断网静默更新，免输管理员密码",
-    "egress": "实测请求 claude.ai/cdn-cgi/trace 比对绑定节点",
-    "stripe": "核验 js.stripe.com/v3/ 支付风控出口与住宅链一致性",
-    "telemetry": "mihomo / 路由第 0 层永久拦截设备崩溃与遥测上报",
-    "cli_takeover": "终端 claude 与外部 IDE 插件均已强制锁定 127.0.0.1:10808",
+let securityCheckSubtitles: [String: String] = [
+    "desktop_sandbox": "检查本机能否加载用于桌面端的 Seatbelt 规则",
+    "ide_sandbox": "检查终端与 IDE 的隔离规则是否生效",
+    "updater_sandbox": "检查本机能否加载更新器的 Seatbelt 规则",
+    "egress": "经专属通道实测 claude.ai/cdn-cgi/trace 并核对绑定的策略组与节点",
+    "stripe": "核验 js.stripe.com/v3/ 经绑定节点链路的可达性与路由一致性",
+    "telemetry": "检查 Mihomo 分流配置是否对常见遥测与崩溃上报域名设置 REJECT",
+    "cli_takeover": "核验终端 claude 包装脚本与 IDE 沙盒配置是否均已指向本地专属通道",
 ]

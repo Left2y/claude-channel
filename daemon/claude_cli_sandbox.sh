@@ -1,291 +1,229 @@
 #!/bin/sh
-# Claude Code CLI & IDE Extension XNU Kernel Sandbox Wrapper
-# Enforces Fail-Closed residential IP verification (127.0.0.1:10808) + claude_code_ide.sb
-
+# Guarded entry point for both the CLI and IDE extensions on macOS.
 set -u
+umask 077
 
-HOME_DIR="${HOME:-$(cd ~ 2>/dev/null && pwd)}"
-GUARD_DIR="$HOME_DIR/.local/share/claude-channel"
-SB_PROFILE="$GUARD_DIR/claude_code_ide.sb"
-STATUS_FILE="$GUARD_DIR/status.json"
-CFG_FILE="$GUARD_DIR/channel_config.json"
-WORKSPACE_DIR="$HOME_DIR/ClaudeWorkspace"
-VERSIONS_DIR="$HOME_DIR/.local/share/claude/versions"
-SELF_PATH="$GUARD_DIR/claude_cli_sandbox.sh"
+fail() { echo "[Claude 专属通道] $*" >&2; exit 1; }
 
-mkdir -p "$WORKSPACE_DIR" 2>/dev/null || true
+port_number() {
+  case "$1" in ''|*[!0-9]*|0*) return 1 ;; esac
+  [ "${#1}" -le 5 ] && [ "$1" -ge 1024 ] && [ "$1" -le 65535 ]
+}
 
-# Safe Python3 resolver (never triggers macOS xcrun CommandLineTools modal dialog!)
-PY_BIN=""
-for cand in "/opt/homebrew/bin/python3" "/usr/local/bin/python3" "/Library/Frameworks/Python.framework/Versions/Current/bin/python3"; do
-  if [ -x "$cand" ]; then
-    PY_BIN="$cand"
-    break
-  fi
-done
-if [ -z "$PY_BIN" ]; then
-  if [ -x "/Library/Developer/CommandLineTools/usr/bin/python3" ] || [ -x "/Applications/Xcode.app/Contents/Developer/usr/bin/python3" ]; then
-    PY_BIN="/usr/bin/python3"
-  fi
-fi
+valid_ide_port() {
+  port_number "$1" || return 1
+  case "$1" in 1080|1081|1086|1087|2080|6152|6153|7890|7891|7897|8118|8888|9090|9097|10808|20170|20171) return 1 ;; esac
+  case ",$2," in *",$1,"*) return 1 ;; esac
+}
 
-# 1. Resolve target binary (supports both PATH `claude <args>` and IDE `claudeProcessWrapper <bin> <args>`)
-TARGET_BIN=""
-if [ $# -ge 1 ] && [ -f "$1" ] && [ -x "$1" ]; then
-  CAND_REAL="$(/bin/realpath "$1" 2>/dev/null || echo "$1")"
-  if [ "$CAND_REAL" != "$SELF_PATH" ]; then
-    case "$1" in
-      */claude|*/claude.exe|*/claude-code*|*/versions/*)
-        TARGET_BIN="$CAND_REAL"
-        shift
-        ;;
-    esac
-  fi
-fi
+safe_path() {
+  case "$1" in /*) ;; *) return 1 ;; esac
+  case "$1" in *[[:cntrl:]]*|*'"'*|*'('*|*')'*|*'\'*) return 1 ;; esac
+}
 
-# 1b. [mihomo 版修复] 原版只认 native installer 布局（~/.local/share/claude/versions），
-#     npm 装的 claude 会「未找到可执行文件」。这里优先用接管时记录的真实路径。
-if [ -z "$TARGET_BIN" ] && [ -s "$GUARD_DIR/originals/claude" ]; then
-  ORIG_BIN="$(/bin/cat "$GUARD_DIR/originals/claude" 2>/dev/null)"
-  if [ -n "$ORIG_BIN" ] && [ -x "$ORIG_BIN" ]; then
-    TARGET_BIN="$ORIG_BIN"
-  fi
-fi
-if [ -z "$TARGET_BIN" ]; then
-  for cand in "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe" \
-              "/usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe"; do
-    if [ -x "$cand" ]; then TARGET_BIN="$cand"; break; fi
+safe_project() {
+  safe_path "$1" && [ "$1" != / ] || return 1
+  case "$HOME_DIR/" in "$1/"*) return 1 ;; esac
+  case "$1/" in
+    /|/Users/|/Volumes/|/Applications/*|/Library/*|/System/*|/etc/*|/dev/*|/usr/*|/bin/*|/sbin/*|/opt/*) return 1 ;;
+    "$HOME_DIR/Applications/"*|"$HOME_DIR/Desktop/"*|"$HOME_DIR/Library/"*|"$HOME_DIR/Movies/"*|"$HOME_DIR/Music/"*|"$HOME_DIR/Pictures/"*|"$HOME_DIR/.ssh/"*|"$HOME_DIR/.gnupg/"*|"$HOME_DIR/.aws/"*|"$HOME_DIR/.config/"*|"$HOME_DIR/.local/"*|"$HOME_DIR/.kube/"*|"$HOME_DIR/.docker/"*|"$HOME_DIR/.claude/"*) return 1 ;;
+    "$HOME_DIR/"*) return 0 ;;
+    /private/*|/tmp/*|/var/*) return 1 ;;
+  esac
+}
+
+json_field() { /usr/bin/plutil -extract "$2" raw -expect "$3" -o - "$1" 2>/dev/null; }
+
+fresh_status() {
+  [ "$(json_field "$STATUS_FILE" unlocked bool)" = true ] || return 1
+  stamp=$(json_field "$STATUS_FILE" updated_at integer) || return 1
+  now=$(/bin/date +%s) || return 1
+  case "$stamp" in ''|*[!0-9]*|0*) return 1 ;; esac
+  [ "${#stamp}" -le 10 ] && [ "$stamp" -le "$now" ] && [ "$((now - stamp))" -le 30 ]
+}
+
+resolve_target() {
+  for target in "$@"; do
+    [ -f "$target" ] && [ -x "$target" ] || continue
+    target=$(/bin/realpath "$target") || continue
+    if safe_path "$target" && [ "$target" != "$SELF" ]; then
+      printf '%s\n' "$target"; return 0
+    fi
   done
-fi
+  return 1
+}
 
-if [ -z "$TARGET_BIN" ]; then
-  if [ -d "$VERSIONS_DIR" ]; then
-    LATEST_VER="$(/bin/ls -1 "$VERSIONS_DIR" 2>/dev/null | /usr/bin/sort -V | /usr/bin/tail -n 1)"
-    if [ -n "$LATEST_VER" ] && [ -x "$VERSIONS_DIR/$LATEST_VER" ]; then
-      TARGET_BIN="$VERSIONS_DIR/$LATEST_VER"
-    fi
-  fi
-fi
+kernel_confined() {
+  # An inherited marker alone never proves confinement. A missing runtime
+  # or kernel API forces a fresh sandbox-exec, whose failure blocks launch.
+  [ "${CLAUDE_XNU_SANDBOXED:-}" = 1 ] || return 1
+  selected=$(json_field "$CFG_FILE" guard_python string) || selected=''
+  for py in "$selected" /opt/homebrew/bin/python3 /usr/local/bin/python3 /Library/Frameworks/Python.framework/Versions/Current/bin/python3 /Library/Developer/CommandLineTools/usr/bin/python3 /Applications/Xcode.app/Contents/Developer/usr/bin/python3; do
+    case "$py" in /*) ;; *) continue ;; esac
+    [ -x "$py" ] || continue
+    "$py" -I -B -S -c 'import ctypes, os, sys
+check = ctypes.CDLL("/usr/lib/libSystem.B.dylib").sandbox_check
+check.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int)
+pid = os.getpid()
+status, cfg = (ctypes.c_char_p(os.fsencode(p)) for p in sys.argv[1:])
+ok = (check(pid, None, 0) == 1 and check(pid, b"file-read-data", 1, status) == 0
+      and check(pid, b"file-write-data", 1, status) == 1 and check(pid, b"file-read-data", 1, cfg) == 1)
+sys.exit(0 if ok else 1)' "$STATUS_FILE" "$HOME_DIR/.config/alma/claude-channel/config.json"
+    return $?
+  done
+  return 1
+}
 
-if [ -z "$TARGET_BIN" ] || [ ! -x "$TARGET_BIN" ]; then
-  echo "⛔ [Claude 专属通道] 未找到可用的 Claude Code 原生可执行文件。" >&2
-  echo "   已查: originals/claude / npm 全局 / $VERSIONS_DIR" >&2
-  exit 1
-fi
+ide_lock_port() {
+  for lock in "$HOME_DIR"/.claude/ide/*.lock; do
+    [ -f "$lock" ] && [ ! -L "$lock" ] || continue
+    candidate=${lock##*/}; candidate=${candidate%.lock}
+    valid_ide_port "$candidate" "$RESERVED" || continue
+    pid=$(json_field "$lock" pid integer) || continue
+    case "$pid" in ''|*[!0-9]*|0*) continue ;; esac
+    # The lock's port must actually be listened on by the named IDE process.
+    exe=$(/bin/ps -p "$pid" -o comm= 2>/dev/null) || continue
+    case "$exe" in
+      */Visual\ Studio\ Code.app/Contents/*|*/Cursor.app/Contents/*|*/Windsurf.app/Contents/*|*/Trae.app/Contents/*|*/Zed.app/Contents/*|*/IntelliJ\ IDEA.app/Contents/*) ;;
+      *) continue ;;
+    esac
+    [ "$(/usr/sbin/lsof -nP -a -u "$(/usr/bin/id -u)" -p "$pid" -iTCP:"$candidate" -sTCP:LISTEN -t 2>/dev/null)" = "$pid" ] || continue
+    printf '%s\n' "$candidate"; return 0
+  done
+  return 1
+}
 
-# 1c. 守护进程锁死时直接拒绝（比 status.json 更快生效）
-if [ -f "$GUARD_DIR/lock.flag" ]; then
-  echo "⛔ [Claude 专属通道] $(cat "$GUARD_DIR/lock.flag" 2>/dev/null || echo '通道已锁死')" >&2
-  echo "   请把 mihomo 的 Claude 策略组切回绑定的住宅节点后重试。" >&2
-  exit 1
-fi
+resolve_git_worktree() {
+  dot_git="$1/.git"
+  [ -f "$dot_git" ] && [ ! -L "$dot_git" ] || return 1
+  IFS= read -r line < "$dot_git" || return 1
+  case "$line" in 'gitdir: '*) raw_wt=${line#'gitdir: '} ;; *) return 1 ;; esac
+  [ -n "$raw_wt" ] || return 1
+  case "$raw_wt" in /*) wt_cand=$raw_wt ;; *) wt_cand="$1/$raw_wt" ;; esac
+  wt_dir=$(/bin/realpath "$wt_cand" 2>/dev/null) || return 1
+  [ -d "$wt_dir" ] && [ ! -L "$wt_dir" ] && safe_path "$wt_dir" || return 1
+  [ -f "$wt_dir/commondir" ] && [ ! -L "$wt_dir/commondir" ] || return 1
+  [ -f "$wt_dir/gitdir" ] && [ ! -L "$wt_dir/gitdir" ] || return 1
+  IFS= read -r common_rel < "$wt_dir/commondir" || return 1
+  IFS= read -r back_rel < "$wt_dir/gitdir" || return 1
+  [ -n "$common_rel" ] && [ -n "$back_rel" ] || return 1
+  case "$common_rel" in /*) common_cand=$common_rel ;; *) common_cand="$wt_dir/$common_rel" ;; esac
+  case "$back_rel" in /*) back_cand=$back_rel ;; *) back_cand="$wt_dir/$back_rel" ;; esac
+  common_dir=$(/bin/realpath "$common_cand" 2>/dev/null) || return 1
+  back_file=$(/bin/realpath "$back_cand" 2>/dev/null) || return 1
+  [ "${common_dir##*/}" = ".git" ] && [ -d "$common_dir" ] && [ ! -L "$common_dir" ] && safe_path "$common_dir" || return 1
+  [ "$(/usr/bin/dirname "$wt_dir")" = "$common_dir/worktrees" ] || return 1
+  [ "$back_file" = "$dot_git" ] || return 1
+  common_parent=$(/usr/bin/dirname "$common_dir")
+  safe_project "$common_parent" || return 1
+  printf '%s\n' "$common_dir"
+}
 
-# 2. If ALREADY inside XNU Seatbelt (e.g. spawned by Claude Desktop Cowork inside claude_desktop.sb),
-#    do NOT call nested sandbox-exec (XNU forbids nested sandbox_init); exec directly with clean env.
-if [ "${CLAUDE_XNU_SANDBOXED:-0}" = "1" ] || [ ! -r "/Library/Preferences/SystemConfiguration/preferences.plist" ]; then
-  export CLAUDE_XNU_SANDBOXED="1"
-  export LANG="en_US.UTF-8"
-  export LC_ALL="en_US.UTF-8"
-  export GIT_CONFIG_GLOBAL="$WORKSPACE_DIR/.gitconfig"
-  export HTTP_PROXY="http://127.0.0.1:10808"
-  export HTTPS_PROXY="http://127.0.0.1:10808"
-  export ALL_PROXY="socks5h://127.0.0.1:10808"
-  export NO_PROXY="localhost,127.0.0.1,::1"
-  export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1"
-  export CLAUDE_CODE_ATTRIBUTION_HEADER="0"
-  exec "$TARGET_BIN" "$@"
-fi
-
-# 3. Allow pure offline `--version` / `-v` / `--help` / `-h` probes (used by IDEs on startup) inside sandbox
-IS_META_ONLY="0"
-if [ $# -eq 1 ]; then
-  case "$1" in
-    --version|-v|--help|-h)
-      IS_META_ONLY="1"
+trusted_config_root() {
+  raw_cfg=${1:-}
+  [ -n "$raw_cfg" ] && [ -d "$raw_cfg" ] && [ ! -L "$raw_cfg" ] || return 1
+  cfg_real=$(/bin/realpath "$raw_cfg" 2>/dev/null) || return 1
+  safe_path "$cfg_real" || return 1
+  case "$cfg_real/" in
+    "$HOME_DIR/Library/Application Support/orca/claude-profiles/"*|"$HOME_DIR/.claude/")
+      printf '%s\n' "$cfg_real"
+      return 0
       ;;
   esac
-fi
+  return 1
+}
 
-# 4. Pre-launch Fail-Closed Residential IP & Port 10808 Verification + sandbox parameter extraction
-if [ -n "$PY_BIN" ]; then
-  EVAL_OUT="$("$PY_BIN" - "$STATUS_FILE" "$CFG_FILE" "$WORKSPACE_DIR" "$TARGET_BIN" "$IS_META_ONLY" <<'PY'
-import glob
-import json
-import os
-import shlex
-import socket
-import sys
+main() {
+  HOME_DIR=$(/bin/realpath "${HOME:?}") || fail '无法解析主目录'
+  safe_path "$HOME_DIR" && [ "$HOME_DIR" != / ] || fail '主目录无效'
+  GUARD_DIR="$HOME_DIR/.local/share/claude-channel"
+  STATUS_FILE="$GUARD_DIR/status.json"
+  CFG_FILE="$GUARD_DIR/channel_config.json"
+  SELF=$(/bin/realpath "$GUARD_DIR/claude_cli_sandbox.sh") || fail '找不到已安装的包装器'
+  [ ! -e "$GUARD_DIR/lock.flag" ] && [ ! -L "$GUARD_DIR/lock.flag" ] || fail '通道已锁定'
+  fresh_status || fail '守护状态无效、已过期或已锁定'
+  LISTEN_HOST=$(json_field "$CFG_FILE" listen_host string) || fail '缺少通道监听地址'
+  case "$LISTEN_HOST" in 127.0.0.1) authority=$LISTEN_HOST ;; ::1) authority='[::1]' ;; *) fail '监听地址无效' ;; esac
+  LISTEN_PORT=$(json_field "$CFG_FILE" listen_port integer) && port_number "$LISTEN_PORT" || fail '通道端口无效'
+  RESERVED=$(json_field "$CFG_FILE" reserved_ports string) || fail '缺少受保护的端口列表'
+  case "$RESERVED" in ''|*[!0-9,]*) fail '受保护的端口列表无效' ;; esac
+  case ",$RESERVED," in *",$LISTEN_PORT,"*) ;; *) fail '通道配置未同步' ;; esac
+  /usr/bin/nc -z -w 1 "$LISTEN_HOST" "$LISTEN_PORT" >/dev/null 2>&1 || fail '通道未监听'
 
-status_file, cfg_file, workspace_dir, target_bin, is_meta = sys.argv[1:6]
-home = os.path.expanduser("~")
-
-tz = "America/New_York"
-try:
-    with open(cfg_file, "r", encoding="utf-8") as f:
-        val = str(json.load(f).get("target_timezone") or "").strip()
-        if val:
-            tz = val
-except Exception:
-    pass
-
-if is_meta != "1":
-    unlocked = False
-    try:
-        with open(status_file, "r", encoding="utf-8") as f:
-            unlocked = bool(json.load(f).get("unlocked"))
-    except Exception:
-        unlocked = False
-
-    port_ok = False
-    try:
-        with socket.create_connection(("127.0.0.1", 10808), timeout=0.4):
-            port_ok = True
-    except OSError:
-        port_ok = False
-
-    if not (unlocked and port_ok):
-        print("BLOCKED=1")
-        sys.exit(0)
-
-try:
-    real_cwd = os.path.realpath(os.getcwd())
-except Exception:
-    real_cwd = workspace_dir
-
-blocked_prefixes = (
-    home + "/Desktop",
-    home + "/Documents",
-    home + "/Downloads",
-    home + "/Library",
-    home + "/Movies",
-    home + "/Pictures",
-    home + "/Music",
-    home + "/.ssh",
-    home + "/.gnupg",
-    home + "/.aws",
-    home + "/.local/share/claude-ip-guard",
-)
-
-relocated = "0"
-project_dir = real_cwd
-if real_cwd == home or any(real_cwd == p or real_cwd.startswith(p + "/") for p in blocked_prefixes):
-    project_dir = workspace_dir
-    relocated = "1"
-
-def ancestor_chain(path_str: str):
-    ancestors = []
-    cur = path_str
-    while cur and cur not in ("/", "/Users", home):
-        ancestors.append(cur)
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            break
-        cur = parent
-    ancestors.reverse()
-    while len(ancestors) < 3:
-        ancestors.append(workspace_dir)
-    return ancestors[:3]
-
-p1, p2, p3 = ancestor_chain(project_dir)
-ext_bin_dir = os.path.dirname(os.path.realpath(target_bin))
-e1, e2, e3 = ancestor_chain(ext_bin_dir)
-
-bad_ports = {7890, 7891, 7897, 6152, 6153, 1080, 1086, 1087, 8118, 8888, 9090, 2080, 20170, 20171}
-ide_port = 10808
-
-def valid_port(val):
-    try:
-        n = int(str(val).strip())
-        if 1024 <= n <= 65535 and n not in bad_ports:
-            return n
-    except Exception:
-        pass
-    return None
-
-env_p = valid_port(os.environ.get("CLAUDE_CODE_SSE_PORT", ""))
-if env_p:
-    ide_port = env_p
-else:
-    for lf in sorted(glob.glob(os.path.join(home, ".claude/ide/*.lock")), key=os.path.getmtime, reverse=True):
-        base_p = valid_port(os.path.splitext(os.path.basename(lf))[0])
-        if base_p:
-            ide_port = base_p
-            break
-
-print("BLOCKED=0")
-print(f"TARGET_TZ={shlex.quote(tz)}")
-print(f"PROJECT_DIR={shlex.quote(project_dir)}")
-print(f"RELOCATED={relocated}")
-print(f"P1={shlex.quote(p1)}")
-print(f"P2={shlex.quote(p2)}")
-print(f"P3={shlex.quote(p3)}")
-print(f"EXT_BIN_DIR={shlex.quote(ext_bin_dir)}")
-print(f"E1={shlex.quote(e1)}")
-print(f"E2={shlex.quote(e2)}")
-print(f"E3={shlex.quote(e3)}")
-print(f"IDE_PORT={ide_port}")
-PY
-)"
-  eval "$EVAL_OUT"
-else
-  # Zero-Python base-macOS fallback (uses /usr/bin/plutil + /usr/bin/nc + /bin/realpath)
-  TARGET_TZ="$(/usr/bin/plutil -extract target_timezone raw -o - "$CFG_FILE" 2>/dev/null || echo "America/New_York")"
-  [ -z "$TARGET_TZ" ] && TARGET_TZ="America/New_York"
-  BLOCKED="0"
-  if [ "$IS_META_ONLY" != "1" ]; then
-    UNLOCKED_VAL="$(/usr/bin/plutil -extract unlocked raw -o - "$STATUS_FILE" 2>/dev/null || echo "false")"
-    if [ "$UNLOCKED_VAL" != "true" ] || ! /usr/bin/nc -z -w 1 127.0.0.1 10808 >/dev/null 2>&1; then
-      BLOCKED="1"
-    fi
+  target=''
+  if [ "$#" -ge 1 ]; then
+    case "$1" in */claude|*/claude.exe|*/claude-code*|*/versions/*) target=$(resolve_target "$1") && shift ;; esac
   fi
-  REAL_CWD="$(/bin/realpath "$(pwd)" 2>/dev/null || echo "$WORKSPACE_DIR")"
-  PROJECT_DIR="$REAL_CWD"
-  RELOCATED="0"
-  case "$REAL_CWD" in
-    "$HOME_DIR"|"$HOME_DIR"/Desktop*|"$HOME_DIR"/Documents*|"$HOME_DIR"/Downloads*|"$HOME_DIR"/Library*|"$HOME_DIR"/Movies*|"$HOME_DIR"/Pictures*|"$HOME_DIR"/Music*|"$HOME_DIR"/.ssh*|"$HOME_DIR"/.gnupg*|"$HOME_DIR"/.aws*|"$HOME_DIR"/.local/share/claude-ip-guard*)
-      PROJECT_DIR="$WORKSPACE_DIR"
-      RELOCATED="1"
-      ;;
-  esac
-  P1="$PROJECT_DIR"; P2="$PROJECT_DIR"; P3="$PROJECT_DIR"
-  EXT_BIN_DIR="$(/usr/bin/dirname "$(/bin/realpath "$TARGET_BIN" 2>/dev/null || echo "$TARGET_BIN")")"
-  E1="$HOME_DIR/.local"; E2="$HOME_DIR/.local/share"; E3="$EXT_BIN_DIR"
-  IDE_PORT="${CLAUDE_CODE_SSE_PORT:-10808}"
-fi
+  if [ -z "$target" ]; then
+    original=$(/bin/cat "$GUARD_DIR/originals/claude" 2>/dev/null) || original=''
+    target=$(resolve_target "$original" /opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe) || target=''
+  fi
+  if [ -z "$target" ]; then
+    versions="$HOME_DIR/.local/share/claude/versions"
+    latest=$(/bin/ls -1 "$versions" 2>/dev/null | /usr/bin/sort -V | /usr/bin/tail -n 1)
+    target=$(resolve_target "$versions/$latest") || fail '找不到可执行的 Claude Code'
+  fi
+  workspace="$HOME_DIR/ClaudeWorkspace"
+  project=$(pwd -P) || fail '无法解析项目路径'
+  if ! safe_project "$project"; then
+    [ ! -L "$workspace" ] && /bin/mkdir -p "$workspace" && [ "$(/bin/realpath "$workspace")" = "$workspace" ] || fail '隔离工作区路径无效'
+    cd "$workspace" || fail '无法进入隔离工作区'
+    project=$workspace
+  fi
+  IDE_PORT=''
+  SSE_PORT=''
+  if valid_ide_port "${CLAUDE_CODE_SSE_PORT:-}" "$RESERVED"; then
+    SSE_PORT=$CLAUDE_CODE_SSE_PORT
+    IDE_PORT=$SSE_PORT
+  elif [ -z "${CLAUDE_CODE_SSE_PORT:-}" ]; then
+    SSE_PORT=$(ide_lock_port) || SSE_PORT=''
+    IDE_PORT=$SSE_PORT
+  fi
+  if [ -z "$IDE_PORT" ] && valid_ide_port "${ORCA_AGENT_HOOK_PORT:-}" "$RESERVED"; then
+    IDE_PORT=$ORCA_AGENT_HOOK_PORT
+  fi
+  CFG_ROOT=$(trusted_config_root "${CLAUDE_CONFIG_DIR:-}") || CFG_ROOT=''
+  unset CLAUDE_CONFIG_DIR CLAUDE_CODE_SSE_PORT
+  if [ -n "$CFG_ROOT" ]; then
+    export CLAUDE_CONFIG_DIR="$CFG_ROOT"
+  else
+    CFG_ROOT="$HOME_DIR/.claude"
+  fi
+  if [ -n "$SSE_PORT" ]; then export CLAUDE_CODE_SSE_PORT="$SSE_PORT"; fi
+  TZ=$(json_field "$CFG_FILE" target_timezone string) || fail '通道时区无效'
+  export TZ LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
+  if [ -s "$workspace/.gitconfig" ]; then
+    export GIT_CONFIG_GLOBAL="$workspace/.gitconfig"
+  else
+    unset GIT_CONFIG_GLOBAL
+  fi
+  export HTTP_PROXY="http://$authority:$LISTEN_PORT" HTTPS_PROXY="http://$authority:$LISTEN_PORT"
+  export ALL_PROXY="socks5h://$authority:$LISTEN_PORT" NO_PROXY='localhost,127.0.0.1,::1'
+  export http_proxy="$HTTP_PROXY" https_proxy="$HTTPS_PROXY" all_proxy="$ALL_PROXY" no_proxy="$NO_PROXY"
+  unset CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
+  export DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 DISABLE_AUTOUPDATER=1 DO_NOT_TRACK=1 CLAUDE_CODE_ATTRIBUTION_HEADER=0
+  [ ! -e "$GUARD_DIR/lock.flag" ] && [ ! -L "$GUARD_DIR/lock.flag" ] && fresh_status || fail '守护已锁定'
+  if kernel_confined; then exec "$target" "$@"; fi
+  export CLAUDE_XNU_SANDBOXED=1
+  ext=$(/usr/bin/dirname "$target")
+  p1=$(/usr/bin/dirname "$project"); p2=$(/usr/bin/dirname "$p1"); p3=$(/usr/bin/dirname "$p2")
+  p4=$(/usr/bin/dirname "$p3"); p5=$(/usr/bin/dirname "$p4"); p6=$(/usr/bin/dirname "$p5")
+  e2=$(/usr/bin/dirname "$ext"); e3=$(/usr/bin/dirname "$e2")
+  set -- -- "$target" "$@"
+  if GIT_COMMON=$(resolve_git_worktree "$project"); then
+    gp1=$(/usr/bin/dirname "$GIT_COMMON")
+    gp2=$(/usr/bin/dirname "$gp1"); gp3=$(/usr/bin/dirname "$gp2")
+    gp4=$(/usr/bin/dirname "$gp3"); gp5=$(/usr/bin/dirname "$gp4"); gp6=$(/usr/bin/dirname "$gp5")
+    set -- -D "GIT_COMMON_DIR=$GIT_COMMON" \
+      -D "GIT_P1=$gp1" -D "GIT_P2=$gp2" -D "GIT_P3=$gp3" \
+      -D "GIT_P4=$gp4" -D "GIT_P5=$gp5" -D "GIT_P6=$gp6" "$@"
+  fi
+  exec /usr/bin/sandbox-exec -f "$GUARD_DIR/claude_code_ide.sb" \
+    -D "HOME_DIR=$HOME_DIR" -D "PROJECT_DIR=$project" -D "PROXY_PORT=$LISTEN_PORT" \
+    -D "IDE_PORT=${IDE_PORT:-$LISTEN_PORT}" -D "CLAUDE_CONFIG_ROOT=$CFG_ROOT" \
+    -D "PROJECT_P1=$p1" -D "PROJECT_P2=$p2" -D "PROJECT_P3=$p3" \
+    -D "PROJECT_P4=$p4" -D "PROJECT_P5=$p5" -D "PROJECT_P6=$p6" \
+    -D "EXT_BIN_PATH=$target" -D "EXT_BIN_DIR=$ext" -D "EXT_P1=$ext" -D "EXT_P2=$e2" -D "EXT_P3=$e3" "$@"
+}
 
-if [ "${BLOCKED:-1}" = "1" ]; then
-  echo "⛔ [Claude 专属通道] 已拦截 Claude Code / IDE 启动：当前未开启专属住宅 IP 节点（127.0.0.1:10808），严禁在普通节点或直连环境下暴露账号！请先在 v2rayN 切回住宅节点。" >&2
-  exit 1
-fi
-
-if [ "${RELOCATED:-0}" = "1" ] && [ "$IS_META_ONLY" = "0" ]; then
-  echo "🛡 [Claude 专属通道] 当前目录为系统个人敏感目录，已自动切换至隔离编程目录: $PROJECT_DIR" >&2
-  cd "$PROJECT_DIR" || exit 1
-fi
-
-export CLAUDE_XNU_SANDBOXED="1"
-export TZ="$TARGET_TZ"
-export LANG="en_US.UTF-8"
-export LC_ALL="en_US.UTF-8"
-export GIT_CONFIG_GLOBAL="$WORKSPACE_DIR/.gitconfig"
-export HTTP_PROXY="http://127.0.0.1:10808"
-export HTTPS_PROXY="http://127.0.0.1:10808"
-export ALL_PROXY="socks5h://127.0.0.1:10808"
-export NO_PROXY="localhost,127.0.0.1,::1"
-export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1"
-export CLAUDE_CODE_ATTRIBUTION_HEADER="0"
-export CLAUDE_CODE_IDE_SKIP_VALID_CHECK="1"
-
-exec /usr/bin/sandbox-exec \
-  -f "$SB_PROFILE" \
-  -D HOME_DIR="$HOME_DIR" \
-  -D IDE_PORT="$IDE_PORT" \
-  -D PROJECT_DIR="$PROJECT_DIR" \
-  -D PROJECT_P1="$P1" \
-  -D PROJECT_P2="$P2" \
-  -D PROJECT_P3="$P3" \
-  -D EXT_BIN_DIR="$EXT_BIN_DIR" \
-  -D EXT_P1="$E1" \
-  -D EXT_P2="$E2" \
-  -D EXT_P3="$E3" \
-  "$TARGET_BIN" "$@"
+main "$@"

@@ -1,0 +1,158 @@
+#!/usr/bin/python3
+"""Give a sandboxed session scoped access to the user's Ego Lite workbench tab."""
+
+import argparse
+import base64
+import json
+import os
+import re
+import socket
+import socketserver
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+HOME = Path.home()
+SOCKET = HOME / '.local/share/claude-channel/workbench-ego.sock'
+EGO = HOME / '.local/bin/ego-browser'
+MAX_REQUEST = 65536
+MAX_REPLY = 16 * 1024 * 1024
+REPLY_MARKER = 'WORKBENCH_EGO_RESULT '
+
+BROWSER_SCRIPT = r'''
+const origin = "http://127.0.0.1:8140";
+const spaceName = "Claude Code local workbench";
+const emit = (data) => console.log("WORKBENCH_EGO_RESULT " + JSON.stringify(data));
+const existing = (await listTaskSpaces()).find((space) => space.name === spaceName);
+if (!existing && request.action === "close") {
+  emit({ text: "工作台标签页已关闭。" });
+} else {
+  if (!existing && request.action !== "open") throw new Error("请先运行 claude-workbench-ego open。");
+  if (existing?.ownership === "user" || existing?.ownership === "agentDelegatedToUser") {
+    throw new Error("工作台标签页目前由用户控制。");
+  }
+  const task = await taskSpace(existing?.id ?? spaceName);
+  const page = task.page("p1");
+  if (request.action === "close") {
+    await task.finish({ keep: [] });
+    emit({ text: "工作台标签页已关闭。" });
+  } else {
+    if (request.action === "open") await page.goto(origin + "/", { timeout: 8000 });
+    if (new URL(await page.url()).origin !== origin) throw new Error("当前标签页已离开工作台，请重新打开。");
+    if (request.ref) {
+      const snapshot = await page.snapshot();
+      const line = snapshot.split("\n").find((text) => text.includes("[ref=" + request.ref.slice(1) + "]"));
+      const textbox = /^\s*textbox\b/.test(line ?? "");
+      if (request.action === "click") {
+        if (!/^\s*(?:button|checkbox|radio|tab|switch)\b/.test(line ?? "")) throw new Error("请选择当前快照中的工作台控件。");
+        await page.click(request.ref, { label: "Use workbench control" });
+      } else {
+        if (!textbox) throw new Error("请选择当前快照中的工作台输入框。");
+        if (request.action === "fill") await page.fill(request.ref, request.text);
+        else await page.press(request.ref, "Enter");
+      }
+      if (new URL(await page.url()).origin !== origin) throw new Error("当前标签页已离开工作台，请重新打开。");
+    }
+    if (request.action === "screenshot") {
+      const { readFile } = await import("node:fs/promises");
+      const path = await page.screenshot();
+      emit({ png: (await readFile(path)).toString("base64") });
+    } else {
+      emit({ text: await page.snapshot() });
+    }
+  }
+}
+'''
+
+
+def browser_call(request):
+    action = request.get('action')
+    required = {'open': set(), 'snapshot': set(), 'screenshot': set(), 'close': set(),
+                'click': {'ref'}, 'fill': {'ref', 'text'}, 'enter': {'ref'}}
+    if not isinstance(action, str) or action not in required or set(request) != {'action'} | required[action]:
+        raise ValueError('不支持的 Ego 工作台操作。')
+    if 'ref' in request and (not isinstance(request['ref'], str) or not re.fullmatch(r'@[0-9]{1,8}', request['ref'])):
+        raise ValueError('请使用页面快照里的 @编号。')
+    if action == 'fill' and (not isinstance(request['text'], str) or len(request['text']) > 10000):
+        raise ValueError('输入内容最多 10000 字符。')
+    script = 'const request = ' + json.dumps(request, ensure_ascii=True) + ';\n' + BROWSER_SCRIPT
+    process = subprocess.run([str(EGO), 'nodejs'], input=script, capture_output=True,
+                             text=True, timeout=24, cwd=HOME)
+    for line in reversed((process.stdout + '\n' + process.stderr).splitlines()):
+        if line.startswith(REPLY_MARKER) and process.returncode == 0:
+            return json.loads(line[len(REPLY_MARKER):])
+    error = process.stderr.strip() or process.stdout.strip()
+    raise RuntimeError(error[-800:] or 'Ego Lite 没有返回工作台页面。')
+
+
+class RequestHandler(socketserver.StreamRequestHandler):
+    def handle(self):
+        self.connection.settimeout(2)
+        try:
+            body = self.rfile.readline(MAX_REQUEST + 1)
+            if not body.endswith(b'\n') or len(body) > MAX_REQUEST:
+                raise ValueError('Ego 工作台请求大小超限。')
+            request = json.loads(body)
+            if not isinstance(request, dict):
+                raise ValueError('Ego 工作台请求必须为 JSON 对象。')
+            reply = json.dumps(browser_call(request), ensure_ascii=False).encode()
+            if len(reply) >= MAX_REPLY:
+                raise ValueError('Ego 工作台结果过大。')
+        except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+            reply = json.dumps({'error': str(exc)}, ensure_ascii=False).encode()
+        self.wfile.write(reply + b'\n')
+
+
+def serve():
+    os.umask(0o077)
+    try:
+        status = SOCKET.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if status.st_uid != os.getuid() or not stat.S_ISSOCK(status.st_mode):
+            raise RuntimeError(f'Unexpected socket path: {SOCKET}')
+        with socket.socket(socket.AF_UNIX) as probe:
+            try:
+                probe.connect(str(SOCKET))
+            except ConnectionRefusedError:
+                SOCKET.unlink()
+            else:
+                raise RuntimeError('Ego workbench service is already running')
+    with socketserver.UnixStreamServer(str(SOCKET), RequestHandler) as server:
+        server.serve_forever()
+
+
+def main():
+    if sys.argv[1:] == ['--serve']:
+        serve()
+        return
+    parser = argparse.ArgumentParser(description='操作 Ego Lite 的本机 AiScholar 工作台标签页。')
+    commands = parser.add_subparsers(dest='action', required=True)
+    for action in ('open', 'snapshot', 'screenshot', 'close'):
+        commands.add_parser(action)
+    for action in ('click', 'fill', 'enter'):
+        action_parser = commands.add_parser(action)
+        action_parser.add_argument('ref')
+        if action == 'fill':
+            action_parser.add_argument('text')
+    try:
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(28)
+            client.connect(str(SOCKET))
+            client.sendall(json.dumps(vars(parser.parse_args()), ensure_ascii=False).encode() + b'\n')
+            with client.makefile('rb') as reply_stream:
+                reply = json.loads(reply_stream.readline(MAX_REPLY))
+        if 'error' in reply:
+            raise ValueError(reply['error'])
+        if 'png' in reply:
+            sys.stdout.buffer.write(base64.b64decode(reply['png'], validate=True))
+        else:
+            print(reply['text'])
+    except (OSError, ValueError) as exc:
+        parser.exit(1, f'工作台 Ego：{exc}\n')
+
+
+if __name__ == '__main__':
+    main()

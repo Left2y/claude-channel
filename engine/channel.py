@@ -26,17 +26,21 @@ Claude 专属通道（mihomo 版）
 
 import argparse
 import asyncio
+import ctypes
+import fcntl
 import http.client
 import io
 import ipaddress
 import json
 import os
-import re
-import shutil
 import plistlib
+import re
+import select
+import shutil
 import signal
-import ssl
 import socket
+import stat
+import ssl
 import struct
 import subprocess
 import sys
@@ -45,9 +49,16 @@ import threading
 import time
 from urllib.parse import quote, urlsplit
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stdout
+from functools import lru_cache
+from contextlib import contextmanager, redirect_stdout
 
+if __name__ == "__main__" and sys.flags.isolated:
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+import client_evidence
 import mihomo
+import project_permissions
+import runtime_evidence
 
 HOME = os.path.expanduser("~")
 CFG_DIR = os.path.join(HOME, ".config/alma/claude-channel")
@@ -57,6 +68,10 @@ STATE_PATH = os.path.join(STATE_DIR, "state.json")
 PID_PATH = os.path.join(STATE_DIR, "bridge.pid")
 LOG_PATH = os.path.join(STATE_DIR, "bridge.log")
 LOCK_FLAG = os.path.join(STATE_DIR, "lock.flag")
+
+DEFAULT_TZ = "America/New_York"
+_TZ_RE = re.compile(r"^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+){0,2}$")
+_ZONEINFO_DIR = "/usr/share/zoneinfo"
 
 DEFAULTS = {
     # Clash Party 兼容入口。向导也可保存显式的本机控制器。
@@ -78,20 +93,166 @@ DEFAULTS = {
     "require_loc": "US",
     "verify_interval": 30,
     # 注入环境（run 子命令）
-    "tz": "America/New_York",
+    "tz": DEFAULT_TZ,
     "lang": "en_US.UTF-8",
 }
 
 # ---------------------------------------------------------------- 基础
 
+def is_valid_tz(value):
+    """Validate an IANA timezone identifier against regex, traversal, and /usr/share/zoneinfo."""
+    if not isinstance(value, str) or not value or ".." in value:
+        return False
+    if not _TZ_RE.fullmatch(value):
+        return False
+    zone_root = os.path.realpath(_ZONEINFO_DIR)
+    candidate = os.path.realpath(os.path.join(zone_root, value))
+    return candidate.startswith(zone_root + os.sep) and os.path.isfile(candidate)
+
+
+def validate_tz(value, default=DEFAULT_TZ):
+    return value if is_valid_tz(value) else default
+
+
+def _validate_loopback_host(host):
+    if not isinstance(host, str) or not host.strip():
+        raise ValueError("监听地址必须为本机回环地址（127.0.0.1 或 ::1）")
+    raw = host.strip().strip("[]")
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        raise ValueError(f"拒绝使用非回环地址：{host}") from None
+    if str(addr) not in ("127.0.0.1", "::1"):
+        raise ValueError(f"拒绝使用非回环地址：{host}")
+    return str(addr)
+
+
+def _is_usable_python3(path):
+    if not path or not os.path.isfile(path) or not os.access(path, os.X_OK):
+        return False
+    real = os.path.realpath(path)
+    if path == "/usr/bin/python3" or real == "/usr/bin/python3":
+        return any(
+            os.path.isfile(cand) and os.access(cand, os.X_OK)
+            for cand in (
+                "/Library/Developer/CommandLineTools/usr/bin/python3",
+                "/Applications/Xcode.app/Contents/Developer/usr/bin/python3",
+            )
+        )
+    return True
+
+
+def _find_python3():
+    """Return a working Python 3 executable without triggering the macOS xcrun CLT prompt."""
+    for cand in (
+        sys.executable,
+        "/opt/homebrew/bin/python3",
+        "/usr/local/bin/python3",
+        "/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
+        "/usr/bin/python3",
+    ):
+        if _is_usable_python3(cand):
+            return cand
+    raise OSError("未找到可用的 Python 3，请安装 Python 3 后重试")
+
+
+def _is_sandboxed():
+    """Query XNU kernel Seatbelt state directly (cannot be spoofed by env vars)."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        lib.sandbox_check.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int)
+        lib.sandbox_check.restype = ctypes.c_int
+        return lib.sandbox_check(os.getpid(), None, 0) == 1
+    except Exception:
+        return False
+
+
+def _ensure_private_dir(path):
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if os.fstat(fd).st_uid != os.getuid():
+            raise PermissionError(f"目录不属于当前用户：{path}")
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+
+
+def _open_private_append(path):
+    _ensure_private_dir(os.path.dirname(os.path.abspath(path)))
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+            raise PermissionError(f"日志文件类型或归属异常：{path}")
+        os.fchmod(fd, 0o600)
+        return os.fdopen(fd, "a", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _write_private_bytes(path, payload, mode=0o600):
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=directory, mode="wb", delete=False) as f:
+            tmp = f.name
+            os.fchmod(f.fileno(), mode)
+            f.write(payload)
+            f.flush()
+        os.replace(tmp, path)
+        tmp = None
+    finally:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def _write_private_text(path, text, mode=0o600):
+    _write_private_bytes(path, text.encode("utf-8"), mode=mode)
+
+
+def _read_config_file():
+    try:
+        with open(CFG_PATH, encoding="utf-8") as stream:
+            data = json.load(stream)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError("配置文件必须是 JSON 对象")
+    return data
+
+
 def load_cfg():
     cfg = dict(DEFAULTS)
     try:
-        with open(CFG_PATH, "r", encoding="utf-8") as f:
-            cfg.update(json.load(f) or {})
-    except Exception:
-        pass
+        cfg.update(_read_config_file())
+        cfg["tz_valid"] = is_valid_tz(cfg.get("tz"))
+    except (OSError, ValueError):
+        cfg["tz_valid"] = False
+    cfg["tz"] = validate_tz(cfg.get("tz"))
     return cfg
+
+
+def save_cfg(cfg, *, strict_tz=False):
+    out = dict(cfg)
+    out.pop("tz_valid", None)
+    raw_tz = out.get("tz", DEFAULT_TZ)
+    if strict_tz and not is_valid_tz(raw_tz):
+        raise ValueError("时区配置无效，请选择有效的 IANA 时区（如 America/New_York）")
+    out["tz"] = validate_tz(raw_tz)
+    out["listen_host"] = _validate_loopback_host(out.get("listen_host", "127.0.0.1"))
+    out["upstream_host"] = _validate_loopback_host(out.get("upstream_host", "127.0.0.1"))
+    if os.path.dirname(os.path.abspath(CFG_PATH)) == os.path.abspath(CFG_DIR):
+        _ensure_private_dir(CFG_DIR)
+    project_permissions.revalidate_for_config(out, publish=lambda: write_json(CFG_PATH, out, mode=0o600))
+    return out
 
 
 def mask(ip):
@@ -112,33 +273,24 @@ def ip_family(ip):
 
 
 def log(msg):
-    os.makedirs(STATE_DIR, exist_ok=True)
+    msg = re.sub(r"(?i)\b(?:https?|socks5h?)://\S+", "[URL]", str(msg)).replace("\n", " ").replace("\r", " ")
     line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n"
     try:
-        if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > 2 * 1024 * 1024:
-            open(LOG_PATH, "w").close()
-        with open(LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(line)
-    except Exception:
+        with _open_private_append(LOG_PATH) as stream:
+            if os.fstat(stream.fileno()).st_size > 2 * 1024 * 1024:
+                stream.truncate(0)
+            stream.write(line)
+    except OSError:
         pass
 
 
-def write_json(path, data):
-    directory = os.path.dirname(os.path.abspath(path))
-    os.makedirs(directory, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=directory, mode="w", encoding="utf-8", delete=False) as f:
-        tmp = f.name
-        try:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-            f.close()
-            os.replace(tmp, path)
-        finally:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
+def write_json(path, data, mode=0o600):
+    _write_private_text(path, json.dumps(data, ensure_ascii=False, indent=2), mode=mode)
 
 
 def save_state(st):
-    write_json(STATE_PATH, st)
+    _ensure_private_dir(STATE_DIR)
+    write_json(STATE_PATH, st, mode=0o600)
 
 
 def read_state():
@@ -164,15 +316,60 @@ def group_now(cfg):
     return d.get("now") or ""
 
 
+@lru_cache(maxsize=48)
+def _static_ports(path, revision):
+    with open(path, encoding="utf-8") as stream:
+        policy = "\n".join(line.split(";", 1)[0] for line in stream)
+    ports = set()
+    for allowance in re.findall(r"\(allow\s+network-outbound\b.*?(?=\n\(|\Z)", policy, re.S):
+        ports.update(re.findall(r'\(remote\s+(?:ip|tcp)\s+"(?:localhost|127\.0\.0\.1|\[::1\]):(\d+|\*)"', allowance))
+    return ports
+
+
+def _sandbox_allows_port(port):
+    # CLI launches read profiles beside this engine. A bundled engine stages these
+    # files before starting a persistent service, replacing the previous copy.
+    paths = {os.path.join(PROFILE_DIR, f"claude_{level}.sb") for level in ("strict", "daily", "paranoid")}
+    paths.update((os.path.join(GUARD_DIR, "claude_code_ide.sb"), os.path.join(GUARD_DIR, "claude_desktop.sb"),
+                  _resolve_daemon_profile("claude_desktop.sb")))
+    for path in paths:
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            continue
+        ports = _static_ports(path, (st.st_ino, st.st_mtime_ns, st.st_size))
+        if str(port) in ports or "*" in ports:
+            return True
+    return False
+
+
+def check_mihomo_mode(cfg, secret=None):
+    settings = mihomo.request(cfg, "GET", "/configs", timeout=2, secret=secret)
+    mode = str(settings.get("mode") or "").lower()
+    if mode != "rule":
+        raise ValueError(f"代理客户端当前为 {mode or '未知'} 模式，请切换到规则模式")
+    port = settings.get("mixed-port")
+    if type(port) is not int or port != cfg.get("upstream_port") or port == listen_port(cfg) or _sandbox_allows_port(port):
+        raise ValueError("Mihomo 混合端口与已核验设置不一致或与沙盒端口冲突，请重新配置")
+    return mode
+
+
 # ---------------------------------------------------------------- 核验
 
-PROBE_HOSTS = ("claude.ai", "api.anthropic.com", "js.stripe.com")
+STRIPE_HOST = "js.stripe.com"
+PROBE_HOSTS = ("claude.ai", "api.anthropic.com", STRIPE_HOST)
+ROUTE_OBSERVATION_TIMEOUT = 8.0
+
+
+class RouteNotObserved(OSError):
+    """The upstream socket never produced a verifiable Mihomo connection."""
 
 
 def selected_node(cfg, secret=None):
     bound = cfg.get("bound_node", "")
     if not bound:
         raise ValueError("请先在接入向导绑定节点")
+    check_mihomo_mode(cfg, secret)
     proxies = mihomo.request(cfg, "GET", "/proxies", timeout=2, secret=secret).get("proxies", {})
     group = proxies.get(cfg["group"], {})
     node = proxies.get(bound, {})
@@ -185,25 +382,44 @@ def selected_node(cfg, secret=None):
     return bound
 
 
-def check_proxy_chain(cfg, source_port, host, port, secret=None):
-    # SOCKS/CONNECT may reply just before the core registers the live connection.
-    for delay in (0, .05, .10, .20, .35, .50, .75):
-        if delay:
-            time.sleep(delay)
-        data = mihomo.request(cfg, "GET", "/connections", timeout=2, secret=secret)
+def check_proxy_chain(cfg, source_port, host, port, secret=None, *, kill_on_mismatch=False, probe_socket=None):
+    # Mihomo registers the route after the outbound dial, even if SOCKS has already replied.
+    deadline = time.monotonic() + ROUTE_OBSERVATION_TIMEOUT
+    expected_host = host.rstrip(".").lower()
+    while (remaining := deadline - time.monotonic()) > 0:
+        if probe_socket is not None and select.select([probe_socket], [], [], 0)[0]:
+            try:
+                closed = not probe_socket.recv(1, socket.MSG_PEEK)
+            except ConnectionResetError:
+                closed = True
+            if closed:
+                raise RouteNotObserved("Mihomo 在报告代理链前关闭探测连接，请检查所选节点的连通性。")
+        data = mihomo.request(cfg, "GET", "/connections", timeout=min(2, remaining), secret=secret)
         for connection in data.get("connections") or ():
             meta = connection.get("metadata") or {}
             target = meta.get("host") or meta.get("destinationIP") or ""
             if (str(meta.get("sourcePort")) != str(source_port)
                     or str(meta.get("destinationPort")) != str(port)
-                    or target.rstrip(".").lower() != host.rstrip(".").lower()):
+                    or target.rstrip(".").lower() != expected_host):
                 continue
             chain = connection.get("chains") or ()
             if chain and chain[0] == cfg.get("bound_node") and cfg["group"] in chain[1:]:
                 return
+            if kill_on_mismatch and connection.get("id"):
+                try:
+                    mihomo.request(
+                        cfg,
+                        "DELETE",
+                        "/connections/" + quote(str(connection["id"]), safe=""),
+                        timeout=1,
+                        secret=secret,
+                    )
+                except Exception:
+                    pass
             observed = " → ".join(reversed(chain)) if chain else "未报告代理链"
             raise ValueError(f"走了 {observed}，预期「{cfg['group']} → {cfg.get('bound_node', '')}」")
-    raise ValueError("Mihomo 未报告此连接的代理链")
+        time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+    raise RouteNotObserved("等待 Mihomo 报告代理链超时，请检查所选节点的连通性。")
 
 
 class VerifiedHTTPSConnection(http.client.HTTPSConnection):
@@ -215,7 +431,8 @@ class VerifiedHTTPSConnection(http.client.HTTPSConnection):
 
     def connect(self):
         # Validate the very socket that will carry TLS, before sending a request.
-        sock = socket.create_connection((self.cfg["upstream_host"], self.cfg["upstream_port"]), timeout=6)
+        upstream = _validate_loopback_host(self.cfg["upstream_host"])
+        sock = socket.create_connection((upstream, self.cfg["upstream_port"]), timeout=6)
         try:
             with sock.makefile("rb") as reader:
                 sock.sendall(b"\x05\x01\x00")
@@ -233,7 +450,7 @@ class VerifiedHTTPSConnection(http.client.HTTPSConnection):
                     size = {1: 4, 4: 16}.get(header[3])
                 if size is None or len(reader.read(size + 2)) != size + 2:
                     raise OSError("Mihomo 返回了不完整的 SOCKS5 响应")
-            check_proxy_chain(self.cfg, sock.getsockname()[1], self.probe_host, 443, self.secret)
+            check_proxy_chain(self.cfg, sock.getsockname()[1], self.probe_host, 443, self.secret, probe_socket=sock)
             self.sock = self._context.wrap_socket(sock, server_hostname=self.probe_host)
         except BaseException:
             sock.close()
@@ -267,6 +484,13 @@ def probe_route(cfg, host, secret=None):
         conn.close()
 
 
+def _probe_route_with_retry(cfg, host, secret):
+    try:
+        return probe_route(cfg, host, secret)
+    except RouteNotObserved:
+        return probe_route(cfg, host, secret)
+
+
 def verify(cfg, *, all_hosts=False, secret=None):
     res = {"ok": False, "ts": int(time.time()), "group": cfg["group"],
            "node": "", "ip": "", "family": "", "loc": "", "colo": "", "reasons": [], "checks": []}
@@ -277,14 +501,18 @@ def verify(cfg, *, all_hosts=False, secret=None):
         return res
 
     hosts = PROBE_HOSTS if all_hosts else PROBE_HOSTS[:1]
+    probe_host = _probe_route_with_retry if all_hosts else probe_route
     with ThreadPoolExecutor(max_workers=len(hosts)) as workers:
-        probes = [workers.submit(probe_route, cfg, host, secret) for host in hosts]
+        probes = [workers.submit(probe_host, cfg, host, secret) for host in hosts]
         for host, probe in zip(hosts, probes):
             try:
                 trace = probe.result()
             except (OSError, ValueError, http.client.HTTPException, mihomo.ControllerError) as exc:
-                res["reasons"].append(f"{host}：{exc}")
-                res["checks"].append({"host": host, "ok": False, "detail": str(exc)})
+                detail = str(exc)
+                if isinstance(exc, ssl.SSLCertVerificationError) and os.path.realpath(sys.executable).startswith("/Library/Frameworks/Python.framework/"):
+                    detail += "；请运行对应 python.org 版本的 Install Certificates.command 后重试"
+                res["reasons"].append(f"{host}：{detail}")
+                res["checks"].append({"host": host, "ok": False, "detail": detail})
                 continue
             if trace:
                 res.update(ip=trace["ip"], family=ip_family(trace["ip"]),
@@ -297,17 +525,20 @@ def verify(cfg, *, all_hosts=False, secret=None):
 
 def fresh_state(cfg, max_age=None):
     st = read_state()
-    if not st:
+    if not isinstance(st, dict) or type(st.get("ts")) not in (int, float):
         return None
-    age = time.time() - st.get("ts", 0)
+    if st.get("ok") and (st.get("group") != cfg.get("group") or st.get("node") != cfg.get("bound_node")):
+        return None
+    age = time.time() - st["ts"]
     if max_age is None:
         max_age = cfg["verify_interval"] * 3
-    return st if age <= max_age else None
+    return st if 0 <= age <= max_age else None
 
 
 # ---------------------------------------------------------------- 通道（TCP 桥）
 
 STATE = {"ok": False, "reason": "未核验", "tunnels": set()}
+_RULES_CACHE = {"ts": 0.0, "key": None, "rules": None}
 
 
 def forced_lock():
@@ -321,7 +552,30 @@ def forced_lock():
     return ""
 
 
-async def _socks_connect(reader, writer, host, port):
+def _cached_rules(cfg):
+    key = (cfg.get("controller_transport"), cfg.get("controller_endpoint"), cfg.get("group"))
+    now = time.monotonic()
+    if _RULES_CACHE["key"] == key and _RULES_CACHE["rules"] is not None and now - _RULES_CACHE["ts"] < 2.0:
+        return _RULES_CACHE["rules"]
+    rules = _rules_list(cfg)
+    _RULES_CACHE.update(ts=now, key=key, rules=rules)
+    return rules
+
+
+def _pre_dial_check(cfg, host, port):
+    """Fail closed before SOCKS5 CONNECT if mode/node drifted or route provably bypasses group."""
+    if forced_lock() or not STATE["ok"]:
+        raise OSError("通道已锁定")
+    check_mihomo_mode(cfg)
+    if not cfg.get("bound_node") or group_now(cfg) != cfg["bound_node"]:
+        raise ValueError("当前节点与绑定节点不一致，已拒绝建立隧道")
+    rules = _cached_rules(cfg)
+    target, rule_detail = _audit_route(host, port, rules)
+    if target is not None and target != cfg["group"]:
+        raise ValueError(f"预检拦截：目标将走 {target}（{rule_detail}），非绑定策略组 {cfg['group']}")
+
+
+async def _socks_send_connect(reader, writer, host, port):
     writer.write(b"\x05\x01\x00")
     await writer.drain()
     if await reader.readexactly(2) != b"\x05\x00":
@@ -335,6 +589,9 @@ async def _socks_connect(reader, writer, host, port):
         request = (b"\x01" if address.version == 4 else b"\x04") + address.packed
     writer.write(b"\x05\x01\x00" + request + struct.pack(">H", port))
     await writer.drain()
+
+
+async def _socks_read_reply(reader):
     header = await reader.readexactly(4)
     if header[0] != 5 or header[1] != 0:
         raise OSError(f"Mihomo 拒绝 SOCKS5 连接（{header[1]}）")
@@ -346,16 +603,33 @@ async def _socks_connect(reader, writer, host, port):
     await reader.readexactly(size + 2)
 
 
-async def upstream_dial(cfg, host, port):
+
+
+async def upstream_dial(cfg, host, port, client=None):
+    if cfg is not STATE.get("cfg") or not STATE["ok"] or forced_lock():
+        raise OSError("通道已锁定")
+    upstream_host = _validate_loopback_host(cfg["upstream_host"])
+    await asyncio.to_thread(_pre_dial_check, cfg, host, port)
+    if cfg is not STATE.get("cfg") or not STATE["ok"] or forced_lock():
+        raise OSError("通道已锁定")
     reader, writer = await asyncio.wait_for(
-        asyncio.open_connection(cfg["upstream_host"], cfg["upstream_port"]), timeout=6)
+        asyncio.open_connection(upstream_host, cfg["upstream_port"]), timeout=6)
+    STATE["tunnels"].add(writer)
     try:
-        await asyncio.wait_for(_socks_connect(reader, writer, host, port), timeout=6)
-        source_port = writer.get_extra_info("sockname")[1]
-        await asyncio.to_thread(check_proxy_chain, cfg, source_port, host, port)
         if cfg is not STATE.get("cfg") or not STATE["ok"] or forced_lock():
             raise OSError("通道已锁定")
+        await asyncio.wait_for(_socks_send_connect(reader, writer, host, port), timeout=6)
+        source_port = writer.get_extra_info("sockname")[1]
+        # Check the live route before accepting the SOCKS reply or forwarding client data.
+        await asyncio.to_thread(check_proxy_chain, cfg, source_port, host, port, kill_on_mismatch=True)
+        await asyncio.wait_for(_socks_read_reply(reader), timeout=6)
+        if cfg is not STATE.get("cfg") or not STATE["ok"] or forced_lock():
+            raise OSError("通道已锁定")
+        session = STATE.get("client_evidence")
+        if session and client and client_evidence.service_target(host, port):
+            session.schedule(client, cfg)
     except BaseException:
+        STATE["tunnels"].discard(writer)
         writer.close()
         raise
     return reader, writer
@@ -384,10 +658,13 @@ async def pipe(a_r, a_w, b_r, b_w):
     finally:
         for writer in (a_w, b_w):
             STATE["tunnels"].discard(writer)
-            writer.close()
+            try:
+                writer.close()
+            except Exception:
+                pass
 
 
-async def handle_socks5(cfg, reader, writer):
+async def handle_socks5(cfg, reader, writer, client):
     # 版本字节(0x05)已在协议探测时读掉，这里只剩 NMETHODS + METHODS
     nmethods = (await reader.readexactly(1))[0]
     await reader.readexactly(nmethods)
@@ -414,18 +691,30 @@ async def handle_socks5(cfg, reader, writer):
         return
     port = struct.unpack(">H", await reader.readexactly(2))[0]
     try:
-        u_r, u_w = await upstream_dial(cfg, host, port)
+        u_r, u_w = await upstream_dial(cfg, host, port, client)
     except Exception as e:
-        log(f"socks5 dial {host}:{port} failed: {e}")
+        log(f"SOCKS5 请求失败：{type(e).__name__}")
         writer.write(b"\x05\x05\x00\x01" + b"\x00" * 6)
         await writer.drain()
         return
-    writer.write(b"\x05\x00\x00\x01" + b"\x00" * 6)
-    await writer.drain()
-    await pipe(reader, writer, u_r, u_w)
+    # Register tunnel synchronously BEFORE any yield/drain so lockouts kill it immediately.
+    STATE["tunnels"].update((writer, u_w))
+    try:
+        if not STATE["ok"] or forced_lock():
+            return
+        writer.write(b"\x05\x00\x00\x01" + b"\x00" * 6)
+        await writer.drain()
+        await pipe(reader, writer, u_r, u_w)
+    finally:
+        for w in (writer, u_w):
+            STATE["tunnels"].discard(w)
+            try:
+                w.close()
+            except Exception:
+                pass
 
 
-async def handle_http(cfg, reader, writer, first_byte):
+async def handle_http(cfg, reader, writer, first_byte, client):
     buf = first_byte
     while b"\r\n\r\n" not in buf:
         chunk = await reader.read(4096)
@@ -459,18 +748,30 @@ async def handle_http(cfg, reader, writer, first_byte):
         host = host.strip("[]")
         port = int(port_s or 443)
         try:
-            u_r, u_w = await upstream_dial(cfg, host, port)
+            u_r, u_w = await upstream_dial(cfg, host, port, client)
         except Exception as e:
-            log(f"connect {target} failed: {e}")
+            log(f"CONNECT 请求失败：{type(e).__name__}")
             writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
             await writer.drain()
             return
-        writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
-        await writer.drain()
-        if rest:
-            u_w.write(rest)
-            await u_w.drain()
-        await pipe(reader, writer, u_r, u_w)
+        # Register tunnel synchronously BEFORE any yield/drain so lockouts kill it immediately.
+        STATE["tunnels"].update((writer, u_w))
+        try:
+            if not STATE["ok"] or forced_lock():
+                return
+            writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            await writer.drain()
+            if rest:
+                u_w.write(rest)
+                await u_w.drain()
+            await pipe(reader, writer, u_r, u_w)
+        finally:
+            for w in (writer, u_w):
+                STATE["tunnels"].discard(w)
+                try:
+                    w.close()
+                except Exception:
+                    pass
         return
 
     # 普通 HTTP 代理请求：绝对 URI -> origin form
@@ -493,27 +794,84 @@ async def handle_http(cfg, reader, writer, first_byte):
     try:
         u_r, u_w = await upstream_dial(cfg, sp.hostname, port)
     except Exception as e:
-        log(f"http {target} failed: {e}")
+        log(f"HTTP 请求失败：{type(e).__name__}")
         writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
         await writer.drain()
         return
-    u_w.write(req.encode("latin-1") + rest)
-    await u_w.drain()
-    await pipe(reader, writer, u_r, u_w)
+    # Register tunnel synchronously BEFORE any yield/drain so lockouts kill it immediately.
+    STATE["tunnels"].update((writer, u_w))
+    try:
+        if not STATE["ok"] or forced_lock():
+            return
+        u_w.write(req.encode("latin-1") + rest)
+        await u_w.drain()
+        await pipe(reader, writer, u_r, u_w)
+    finally:
+        for w in (writer, u_w):
+            STATE["tunnels"].discard(w)
+            try:
+                w.close()
+            except Exception:
+                pass
 
 
-async def handle_conn(cfg, reader, writer):
+def _endpoint_name(address):
+    host, port = address[:2]
+    ip = ipaddress.ip_address(host)
+    return f"[{ip}]:{port}" if ip.version == 6 else f"{ip}:{port}"
+
+
+def _same_user_client_pid(peer, local):
+    expected = "n" + _endpoint_name(peer) + "->" + _endpoint_name(local)
+    uid = str(os.getuid())
+    try:
+        result = subprocess.run(["/usr/sbin/lsof", "-nP", "-a", "-u", uid, f"-iTCP:{local[1]}",
+                                 "-sTCP:ESTABLISHED", "-Fnu"], capture_output=True, text=True, timeout=2)
+    except (OSError, subprocess.TimeoutExpired):
+        return 0
+    matched = pid = 0
+    owner = None
+    for field in result.stdout.splitlines() if result.returncode == 0 else ():
+        if field.startswith("p"):
+            pid = int(field[1:]) if field[1:].isdigit() else 0
+            owner = None
+        elif field.startswith("u"):
+            owner = field[1:]
+        elif owner == uid and field == expected:
+            if pid < 2 or (matched and matched != pid):
+                return 0
+            matched = pid
+    return matched
+
+
+async def handle_conn(cfg, reader, writer, owner_checks):
     try:
         first = await asyncio.wait_for(reader.read(1), timeout=15)
         if not first:
             return
+        peer = writer.get_extra_info("peername")
+        local = writer.get_extra_info("sockname")
+        async with owner_checks:
+            pid = await asyncio.to_thread(_same_user_client_pid, peer, local)
+            if not pid:
+                return
+        client = (pid, peer, local)
         if first == b"\x05":
-            await handle_socks5(cfg, reader, writer)
+            await handle_socks5(cfg, reader, writer, client)
         else:
-            await handle_http(cfg, reader, writer, first)
+            await handle_http(cfg, reader, writer, first, client)
     except Exception as e:
-        log(f"conn error: {e}")
+        log(f"连接失败：{type(e).__name__}")
     finally:
+        try:
+            writer.close()
+        except Exception:
+            pass
+
+
+def _close_all_tunnels():
+    for writer in list(STATE["tunnels"]):
+        STATE["tunnels"].discard(writer)
         try:
             writer.close()
         except Exception:
@@ -522,53 +880,83 @@ async def handle_conn(cfg, reader, writer):
 
 def apply_bridge_verification(res):
     was = STATE["ok"]
-    STATE["ok"] = res["ok"]
-    STATE["reason"] = "；".join(res["reasons"]) or "已核验绑定节点"
-    save_state(res)
-    if not res["ok"]:
-        for writer in STATE["tunnels"]:
-            writer.close()
-    if was != res["ok"]:
-        msg = f"{res['node']} / {mask(res['ip'])} ({res['loc']})" if res["ok"] else STATE["reason"]
-        log(f"通道{'解锁' if res['ok'] else '锁死'}：{msg}")
+    ok = bool(res.get("ok"))
+    STATE["ok"] = ok
+    STATE["reason"] = "；".join(res.get("reasons") or ()) or "已核验绑定节点"
+    if not ok:
+        _close_all_tunnels()
+        if STATE.get("client_evidence"):
+            STATE["client_evidence"].invalidate()
+    try:
+        save_state(res)
+    except OSError as exc:
+        log(f"WARN: save_state failed: {exc}")
+    if was != ok:
+        msg = f"{res.get('node', '')} / {mask(res.get('ip', ''))} ({res.get('loc', '')})" if ok else STATE["reason"]
+        log(f"通道{'解锁' if ok else '锁死'}：{msg}")
 
 
 async def verify_loop(cfg):
     last_checked = 0.0
-    while True:
-        try:
-            current = load_cfg()
-            if current != cfg:
-                cfg = current
-                STATE["cfg"] = cfg
-                apply_bridge_verification({"ok": False, "ts": int(time.time()), "reasons": ["接入设置已变更，正在重新核验"]})
-            reason = forced_lock()
-            if reason:
-                raise ValueError(reason)
-            if not cfg.get("bound_node") or await asyncio.to_thread(group_now, cfg) != cfg["bound_node"]:
-                raise ValueError("当前节点与绑定节点不一致，请切回绑定节点")
-            if not STATE["ok"] or time.monotonic() - last_checked >= cfg["verify_interval"]:
-                result = await asyncio.to_thread(verify, cfg)
-                if forced_lock():
-                    raise ValueError(forced_lock())
-                apply_bridge_verification(result)
-                last_checked = time.monotonic()
-        except (ValueError, mihomo.ControllerError) as exc:
-            apply_bridge_verification({"ok": False, "ts": int(time.time()), "reasons": [str(exc)]})
-        await asyncio.sleep(1.5)
+    listener = (cfg["listen_host"], listen_port(cfg))
+    try:
+        while True:
+            try:
+                current = load_cfg()
+                if current != cfg:
+                    cfg = current
+                    STATE["cfg"] = cfg
+                    _RULES_CACHE.update(ts=0.0, key=None, rules=None)
+                    apply_bridge_verification({"ok": False, "ts": int(time.time()), "reasons": ["接入设置已变更，正在重新核验"]})
+                if listener != (cfg["listen_host"], listen_port(cfg)):
+                    raise ValueError("监听地址已变更，请重新启动专属通道")
+                reason = forced_lock()
+                if reason:
+                    raise ValueError(reason)
+                await asyncio.to_thread(check_mihomo_mode, cfg)
+                if not cfg.get("bound_node") or await asyncio.to_thread(group_now, cfg) != cfg["bound_node"]:
+                    raise ValueError("当前节点与绑定节点不一致，请切回绑定节点")
+                if not STATE["ok"] or time.monotonic() - last_checked >= cfg["verify_interval"]:
+                    result = await asyncio.to_thread(verify, cfg)
+                    if forced_lock():
+                        raise ValueError(forced_lock())
+                    apply_bridge_verification(result)
+                    last_checked = time.monotonic()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                apply_bridge_verification({"ok": False, "ts": int(time.time()),
+                                           "reasons": [str(exc) or type(exc).__name__]})
+            await asyncio.sleep(1.5)
+    finally:
+        STATE["ok"] = False
+        _close_all_tunnels()
 
 
 async def serve(cfg):
+    bind_host = _validate_loopback_host(cfg.get("listen_host", ""))
+    _validate_loopback_host(cfg.get("upstream_host", "127.0.0.1"))
     STATE["ok"] = False
     STATE["cfg"] = cfg
-    asyncio.ensure_future(verify_loop(cfg))
-    server = await asyncio.start_server(
-        lambda r, w: handle_conn(STATE["cfg"], r, w), cfg["listen_host"], cfg["listen_port"]
-    )
-    log(f"bridge listening on {cfg['listen_host']}:{cfg['listen_port']} -> "
-        f"{cfg['upstream_host']}:{cfg['upstream_port']} (group={cfg['group']})")
-    async with server:
-        await server.serve_forever()
+    STATE["client_evidence"] = client_evidence.Session(sys.modules[__name__])
+    owner_checks = asyncio.Semaphore(4)
+    verify_task = asyncio.create_task(verify_loop(cfg))
+    try:
+        server = await asyncio.start_server(
+            lambda r, w: handle_conn(STATE["cfg"], r, w, owner_checks), bind_host, cfg["listen_port"]
+        )
+        log(f"bridge listening on {bind_host}:{cfg['listen_port']} -> "
+            f"{cfg['upstream_host']}:{cfg['upstream_port']} (group={cfg['group']})")
+        async with server, runtime_evidence.bridge_heartbeat(sys.modules[__name__]):
+            await server.serve_forever()
+    finally:
+        STATE["ok"] = False
+        _close_all_tunnels()
+        verify_task.cancel()
+        try:
+            await verify_task
+        except asyncio.CancelledError:
+            pass
 
 
 # ---------------------------------------------------------------- 命令
@@ -590,6 +978,45 @@ def pid_alive(pid):
 
 
 INSTALLED_ENGINE_DIR = os.path.join(STATE_DIR, "engine")
+_ENGINE_FILES = ("channel.py", "mihomo.py", "project_permissions.py", "doctor.py",
+                 "policy_evidence.py", "client_evidence.py", "runtime_evidence.py", "profiles/selftest.py",
+                 "profiles/claude_daily.sb", "profiles/claude_strict.sb", "profiles/claude_paranoid.sb")
+_DAEMON_FILES = ("claude_ip_guard.py", "claude_cli_sandbox.sh", "profiles/claude_desktop.sb", "profiles/claude_updater.sb")
+
+
+def _install_runtime(src, dest, files, *, daemon_src=None):
+    parent = os.path.dirname(dest)
+    _ensure_private_dir(parent)
+    with _open_private_append(os.path.join(parent, ".install.lock")) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if os.path.islink(dest):
+            raise ValueError(f"运行时目录不能是符号链接：{dest}")
+        with tempfile.TemporaryDirectory(dir=parent) as temporary:
+            stage = os.path.join(temporary, "runtime")
+            members = [(src, name, name) for name in files]
+            if daemon_src:
+                members.extend((daemon_src, name, os.path.join("daemon", name)) for name in _DAEMON_FILES)
+            for root, name, relative_dest in members:
+                source = os.path.join(root, name)
+                if os.path.realpath(source) != os.path.join(os.path.realpath(root), name) or not os.path.isfile(source):
+                    raise ValueError(f"缺失或重定向的运行时文件：{name}")
+                target = os.path.join(stage, relative_dest)
+                os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+                shutil.copyfile(source, target)
+                os.chmod(target, 0o700 if name.endswith((".py", ".sh")) else 0o600)
+            if not os.path.exists(dest):
+                os.rename(stage, dest)
+                return
+            libc = ctypes.CDLL(None, use_errno=True)
+            if sys.platform == "darwin":
+                rc = libc.renamex_np(os.fsencode(stage), os.fsencode(dest), 2)  # RENAME_SWAP
+            elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+                rc = libc.renameat2(-100, os.fsencode(stage), -100, os.fsencode(dest), 2)  # RENAME_EXCHANGE
+            else:
+                raise OSError("系统不支持原子更新运行时目录")
+            if rc:
+                code = ctypes.get_errno()
+                raise OSError(code, os.strerror(code), dest)
 
 
 def _ensure_installed_engine(force=False):
@@ -604,44 +1031,87 @@ def _ensure_installed_engine(force=False):
     )
     if not ephemeral and not force:
         return cur
+    daemon_src = _guard_daemon_dir()
+    if not daemon_src:
+        raise ValueError("无法找到随引擎分发的守护运行时")
+    _install_runtime(os.path.dirname(cur), INSTALLED_ENGINE_DIR, _ENGINE_FILES, daemon_src=daemon_src)
+    return os.path.join(INSTALLED_ENGINE_DIR, "channel.py")
+
+
+def _owned_process(pid_file, command):
     try:
-        os.makedirs(INSTALLED_ENGINE_DIR, mode=0o755, exist_ok=True)
-        dst_py = os.path.join(INSTALLED_ENGINE_DIR, "channel.py")
-        if os.path.abspath(cur) != os.path.abspath(dst_py):
-            shutil.copy2(cur, dst_py)
-            shutil.copy2(mihomo.__file__, os.path.join(INSTALLED_ENGINE_DIR, "mihomo.py"))
-        os.chmod(dst_py, 0o755)
-        src_prof = os.path.join(os.path.dirname(cur), "profiles")
-        dst_prof = os.path.join(INSTALLED_ENGINE_DIR, "profiles")
-        if os.path.isdir(src_prof) and os.path.abspath(src_prof) != os.path.abspath(dst_prof):
-            if os.path.isdir(dst_prof):
-                shutil.rmtree(dst_prof)
-            shutil.copytree(src_prof, dst_prof)
-        return dst_py
-    except OSError as e:
-        log(f"WARN: sync engine to {INSTALLED_ENGINE_DIR} failed: {e}")
-        return cur
+        with open(pid_file, encoding="ascii") as stream:
+            pid = int(stream.read().strip())
+        if pid < 2:
+            return 0
+        result = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "uid=,command="],
+                                capture_output=True, text=True, timeout=2)
+        fields = result.stdout.strip().split(None, 1)
+        scripts = (os.path.abspath(__file__), os.path.join(INSTALLED_ENGINE_DIR, "channel.py"))
+        if (result.returncode == 0 and len(fields) == 2 and fields[0] == str(os.getuid())
+                and any(fields[1].endswith(" " + path + " " + command) for path in scripts)):
+            return pid
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return 0
+
+
+def _standalone_pid():
+    return _owned_process(PID_PATH, "_serve")
+
+
+def _launchd_pid(label):
+    try:
+        job = subprocess.run(["/bin/launchctl", "print", f"gui/{os.getuid()}/{label}"],
+                             capture_output=True, text=True, timeout=2)
+        match = re.search(r"^\s*pid = (\d+)\s*$", job.stdout, re.MULTILINE) if job.returncode == 0 else None
+        return int(match.group(1)) if match else 0
+    except (OSError, subprocess.TimeoutExpired):
+        return 0
+
+
+def _bridge_running(cfg):
+    try:
+        host = _validate_loopback_host(cfg.get("listen_host", "127.0.0.1"))
+    except ValueError:
+        return False, False, False, 0
+    port = listen_port(cfg)
+    if not port_open(host, port):
+        return False, False, False, 0
+    try:
+        job_pid = _launchd_pid(PLIST_LABEL)
+        result = subprocess.run(["/usr/sbin/lsof", "-nP", "-a", "-u", str(os.getuid()), f"-iTCP:{port}",
+                                 "-sTCP:LISTEN", "-Fn"], capture_output=True, text=True, timeout=2)
+        standalone = _standalone_pid()
+        listener = "n" + _endpoint_name((host, port))
+        pid = 0
+        for field in result.stdout.splitlines() if result.returncode == 0 else ():
+            if field.startswith("p"):
+                pid = int(field[1:])
+            elif field == listener and pid > 1 and pid in (job_pid, standalone):
+                return True, True, pid == job_pid, pid
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return True, False, False, 0
+
+
+def _bootout(label):
+    target = f"gui/{os.getuid()}/{label}"
+    bootout = subprocess.run(["/bin/launchctl", "bootout", target], capture_output=True, text=True, timeout=10)
+    deadline = time.monotonic() + 3.0
+    while subprocess.run(["/bin/launchctl", "print", target], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, timeout=4).returncode == 0:
+        if time.monotonic() >= deadline:
+            raise OSError(f"无法停止 {label}：{bootout.stderr.strip()}")
+        time.sleep(0.1)
 
 
 def cmd_status(cfg, as_json=False):
-    up = port_open(cfg["listen_host"], cfg["listen_port"])
-    pid = 0
-    if os.path.exists(PID_PATH):
-        try:
-            pid = int(open(PID_PATH).read().strip() or 0)
-        except Exception:
-            pid = 0
-    running = bool(pid and pid_alive(pid))
-    via_launchd = False
-    if not running and up:
-        r = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/app.alma.claude-channel"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        via_launchd = r.returncode == 0
-        if via_launchd:
-            running = True
+    up, running, via_launchd, pid = _bridge_running(cfg)
+    channel_running = bool(up and running)
     st = fresh_state(cfg)
     try:
-        cur_node = group_now(cfg)
+        cur_node = selected_node(cfg)
     except Exception:
         cur_node = ""
     if not st or not cur_node or cur_node != cfg.get("bound_node") or st.get("node") != cur_node:
@@ -653,19 +1123,17 @@ def cmd_status(cfg, as_json=False):
     reasons = list(st.get("reasons", []))
     if locked and lock_reason not in reasons:
         reasons.insert(0, lock_reason)
-    effective_ok = bool(st.get("ok")) and not locked
+    if not channel_running:
+        not_running_reason = "专属通道未在运行，请先启动专属通道"
+        if not_running_reason not in reasons:
+            reasons.insert(0, not_running_reason)
+    effective_ok = bool(st.get("ok")) and not locked and channel_running
 
-    guard_running = False
-    try:
-        gr = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{GUARD_LABEL}"],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
-        guard_running = gr.returncode == 0
-    except Exception:
-        pass
+    guard_running = bool(_launchd_pid(GUARD_LABEL))
     watch_pid = routes_watch_running()
 
     out = {
-        "channel": "up" if (up and running) else ("port-open" if up else "down"),
+        "channel": "up" if channel_running else ("port-open" if up else "down"),
         "via": "launchd" if via_launchd else "standalone",
         "listen": f"{cfg['listen_host']}:{cfg['listen_port']}",
         "pid": pid if running else 0,
@@ -678,9 +1146,10 @@ def cmd_status(cfg, as_json=False):
         "ok": effective_ok,
         "reasons": reasons,
         "age_sec": int(time.time() - st.get("ts", 0)) if st else None,
-        "channel_running": bool(up and running),
+        "channel_running": channel_running,
         "bound_node": cfg.get("bound_node", ""),
-        "tz": cfg.get("tz", "America/New_York"),
+        "tz": validate_tz(cfg.get("tz")),
+        "tz_valid": cfg.get("tz_valid", is_valid_tz(cfg.get("tz"))),
         "locked": locked,
         "lock_reason": lock_reason,
         "guard_running": guard_running,
@@ -709,17 +1178,18 @@ def cmd_status(cfg, as_json=False):
 
 
 def cmd_up(cfg, force=False):
-    if port_open(cfg["listen_host"], cfg["listen_port"]):
-        pid = 0
-        if os.path.exists(PID_PATH):
-            try:
-                pid = int(open(PID_PATH).read().strip() or 0)
-            except Exception:
-                pid = 0
-        if pid and pid_alive(pid):
+    try:
+        host = _validate_loopback_host(cfg.get("listen_host", "127.0.0.1"))
+    except ValueError as exc:
+        print(f"⛔ {exc}", file=sys.stderr)
+        return 1
+    port = listen_port(cfg)
+    up, running, _, pid = _bridge_running(cfg)
+    if up:
+        if running:
             print(f"通道已在运行 (pid {pid})")
             return cmd_status(cfg)
-        print(f"⛔ 端口 {cfg['listen_port']} 已被其它程序占用（不是本通道），先确认是什么")
+        print(f"⛔ 端口 {port} 已被其它程序占用（不是本通道），先确认是什么")
         return 2
 
     res = verify(cfg)
@@ -731,17 +1201,17 @@ def cmd_up(cfg, force=False):
         print("   （确认不是住宅节点就先别起；确实要起加 --force）")
         return 1
 
-    os.makedirs(STATE_DIR, exist_ok=True)
-    logf = open(LOG_PATH, "a")
-    p = subprocess.Popen(
-        [sys.executable, os.path.abspath(__file__), "_serve"],
-        stdout=logf, stderr=logf, stdin=subprocess.DEVNULL, start_new_session=True,
-    )
-    with open(PID_PATH, "w") as f:
-        f.write(str(p.pid))
+    _ensure_private_dir(STATE_DIR)
+    script = _ensure_installed_engine(force=True)
+    with _open_private_append(LOG_PATH) as logf:
+        p = subprocess.Popen(
+            [_find_python3(), "-I", "-B", "-S", script, "_serve"],
+            stdout=logf, stderr=logf, stdin=subprocess.DEVNULL, start_new_session=True,
+        )
+    _write_private_text(PID_PATH, str(p.pid), mode=0o600)
     for _ in range(40):
-        if port_open(cfg["listen_host"], cfg["listen_port"]):
-            print(f"🟢 通道已启动 pid {p.pid}，{cfg['listen_host']}:{cfg['listen_port']}")
+        if port_open(host, port):
+            print(f"🟢 通道已启动 pid {p.pid}，{host}:{port}")
             return cmd_status(cfg)
         time.sleep(0.1)
     print(f"⚠️ 进程起了 (pid {p.pid}) 但端口没通，看日志 {LOG_PATH}")
@@ -749,26 +1219,32 @@ def cmd_up(cfg, force=False):
 
 
 def cmd_down(cfg):
-    stopped = False
-    pid = 0
-    if os.path.exists(PID_PATH):
-        try:
-            pid = int(open(PID_PATH).read().strip() or 0)
-        except Exception:
-            pid = 0
-    if pid and pid_alive(pid):
+    pid = _standalone_pid()
+    if pid:
         try:
             os.kill(pid, signal.SIGTERM)
-            stopped = True
-        except OSError:
+        except ProcessLookupError:
             pass
-    if os.path.exists(PID_PATH):
-        try:
-            os.remove(PID_PATH)
-        except OSError:
-            pass
-    print("已关闭通道" if stopped else "通道本来就没在跑")
+        for _ in range(30):
+            if _standalone_pid() != pid:
+                break
+            time.sleep(.1)
+        else:
+            print("独立通道仍在运行，已保留进程记录", file=sys.stderr)
+            return 1
+    try:
+        os.remove(PID_PATH)
+    except FileNotFoundError:
+        pass
+    print("已关闭通道" if pid else "独立通道未运行")
     return 0
+
+
+def _proxy_env_urls(cfg):
+    host = _validate_loopback_host(cfg.get("listen_host", "127.0.0.1"))
+    port = listen_port(cfg)
+    host_url = f"[{host}]" if ":" in host else host
+    return host, port, f"http://{host_url}:{port}", f"socks5h://{host_url}:{port}"
 
 
 def cmd_run(cfg, argv):
@@ -782,19 +1258,27 @@ def cmd_run(cfg, argv):
               file=sys.stderr)
         return 1
 
-    env = dict(os.environ)
-    proxy = f"http://{cfg['listen_host']}:{cfg['listen_port']}"
-    if not port_open(cfg["listen_host"], cfg["listen_port"]) or forced_lock():
+    try:
+        host, port, http_proxy, socks_proxy = _proxy_env_urls(cfg)
+    except ValueError as exc:
+        print(f"⛔ {exc}", file=sys.stderr)
+        return 1
+    if not all(_bridge_running(cfg)[:2]) or forced_lock():
         print("请先启动并解锁专属通道", file=sys.stderr)
         return 1
-    env["HTTP_PROXY"] = env["http_proxy"] = proxy
-    env["HTTPS_PROXY"] = env["https_proxy"] = proxy
-    env["ALL_PROXY"] = env["all_proxy"] = f"socks5h://{cfg['listen_host']}:{cfg['listen_port']}"
+    env = dict(os.environ)
+    env["HTTP_PROXY"] = env["http_proxy"] = http_proxy
+    env["HTTPS_PROXY"] = env["https_proxy"] = http_proxy
+    env["ALL_PROXY"] = env["all_proxy"] = socks_proxy
     env["NO_PROXY"] = env["no_proxy"] = "localhost,127.0.0.1,::1"
-    env["TZ"] = cfg["tz"]
+    env["TZ"] = validate_tz(cfg.get("tz"))
     env["LANG"] = cfg["lang"]
     env["LC_ALL"] = cfg["lang"]
-    env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+    env.pop("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", None)
+    env["DISABLE_TELEMETRY"] = "1"
+    env["DISABLE_ERROR_REPORTING"] = "1"
+    env["DISABLE_AUTOUPDATER"] = "1"
+    env["DO_NOT_TRACK"] = "1"
     env["CLAUDE_CODE_ATTRIBUTION_HEADER"] = "0"
     print(f"🟢 通道 OK：{res['node']} / {mask(res['ip'])} {res['loc']} → {argv[0]}", file=sys.stderr)
     try:
@@ -804,29 +1288,165 @@ def cmd_run(cfg, argv):
         return 127
 
 
+def cmd_open_desktop(cfg):
+    """Fail-closed sandboxed launcher for /Applications/Claude.app."""
+    up, running, _, _ = _bridge_running(cfg)
+    if not (up and running):
+        print("⛔ 专属通道未在运行，已拦截启动 Claude 桌面版", file=sys.stderr)
+        return 1
+    lock_reason = forced_lock()
+    if lock_reason:
+        print(f"⛔ 专属通道已锁定：{lock_reason}", file=sys.stderr)
+        return 1
+    st = verify(cfg)
+    save_state(st)
+    if not st.get("ok"):
+        print("⛔ 当前不是绑定的住宅出口，已拦截启动 Claude 桌面版", file=sys.stderr)
+        for r in st.get("reasons") or ():
+            print(f"   - {r}", file=sys.stderr)
+        return 1
+
+    app_bin = "/Applications/Claude.app/Contents/MacOS/Claude"
+    if not (os.path.isfile(app_bin) and os.access(app_bin, os.X_OK)):
+        print("⛔ 未检测到可执行的 /Applications/Claude.app", file=sys.stderr)
+        return 1
+
+    desk_sb = _active_daemon_profile("claude_desktop.sb")
+    params = _desktop_profile_params(cfg)
+    ok_sb, err_sb = _compile_sb_profile(desk_sb, params)
+    if not ok_sb:
+        print(f"⛔ 桌面端沙盒规则校验失败（{err_sb}），已拒绝无沙盒启动", file=sys.stderr)
+        return 1
+
+    try:
+        _, _, http_proxy, socks_proxy = _proxy_env_urls(cfg)
+    except ValueError as exc:
+        print(f"⛔ {exc}", file=sys.stderr)
+        return 1
+
+    env = dict(os.environ)
+    env["HTTP_PROXY"] = env["http_proxy"] = http_proxy
+    env["HTTPS_PROXY"] = env["https_proxy"] = http_proxy
+    env["ALL_PROXY"] = env["all_proxy"] = socks_proxy
+    env["NO_PROXY"] = env["no_proxy"] = "localhost,127.0.0.1,::1"
+    env["TZ"] = validate_tz(cfg.get("tz"))
+    env["LANG"] = cfg.get("lang") or DEFAULTS["lang"]
+    env["LC_ALL"] = env["LANG"]
+    env["CLAUDE_XNU_SANDBOXED"] = "1"
+
+    cmd = [
+        "/usr/bin/sandbox-exec",
+        "-f", desk_sb,
+        "-D", f"HOME_DIR={HOME}",
+        *(part for key, value in params.items() for part in ("-D", f"{key}={value}")),
+        "--",
+        app_bin,
+        f"--proxy-server={http_proxy}",
+        "--proxy-bypass-list=<-loopback>",
+        "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+    ]
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        print(f"⛔ 启动 Claude 桌面版失败：{exc}", file=sys.stderr)
+        return 1
+    time.sleep(0.3)
+    rc = proc.poll()
+    if rc is not None:
+        print(f"沙盒启动进程已退出（{rc}），请完全退出已打开的 Claude 桌面版再重试", file=sys.stderr)
+        return 1
+    print(f"🟢 已在 XNU 沙盒中启动 Claude 桌面版（pid {proc.pid}，代理 {http_proxy}）")
+    return 0
+
+
 PROFILE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "profiles")
 
 
-def _ancestors(path, n=3):
-    """取 path 的 n 级祖先（原版 PROJECT_P1..P3 / EXT_P1..E3 就是这么算的）。"""
-    out, cur = [], os.path.abspath(path)
-    stop = {"/", "/Users", HOME}
-    while cur and cur not in stop:
-        out.append(cur)
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            break
-        cur = parent
-    out.reverse()
-    return out[:n] + [HOME] * (n - len(out[:n]))
+def _is_wrapper_target(path):
+    if not isinstance(path, str) or not path:
+        return False
+    known = (GUARD_DIR, os.path.join(HOME, ".local/share/claude-ip-guard"))
+    return any(os.path.realpath(path) == os.path.realpath(os.path.join(root, "claude_cli_sandbox.sh")) for root in known)
+
+
+def _resolve_real_claude_bin():
+    """Locate the real underlying Claude CLI binary, never returning the sandbox wrapper."""
+    candidates = []
+    rec = os.path.join(GUARD_DIR, "originals", "claude")
+    if os.path.isfile(rec):
+        try:
+            recorded = open(rec, encoding="utf-8").read().strip()
+            if recorded:
+                candidates.append(recorded)
+        except OSError:
+            pass
+    links_rec = os.path.join(GUARD_DIR, "originals", "links.json")
+    if os.path.isfile(links_rec):
+        try:
+            mapping = json.load(open(links_rec, encoding="utf-8"))
+            if isinstance(mapping, dict):
+                candidates.extend(v for v in mapping.values() if isinstance(v, str))
+        except Exception:
+            pass
+    candidates.extend([
+        "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe",
+        "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js",
+        "/usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe",
+        "/usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js",
+        os.path.join(HOME, ".npm-global/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe"),
+        os.path.join(HOME, ".npm-global/lib/node_modules/@anthropic-ai/claude-code/cli.js"),
+    ])
+    versions_dir = os.path.join(HOME, ".local/share/claude/versions")
+    if os.path.isdir(versions_dir):
+        try:
+            entries = sorted(os.listdir(versions_dir), reverse=True)
+            for name in entries:
+                candidates.append(os.path.join(versions_dir, name))
+        except OSError:
+            pass
+    for cand in candidates:
+        if not cand or _is_wrapper_target(cand):
+            continue
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return os.path.realpath(cand)
+    return ""
+
+
+def _desktop_profile_params(cfg):
+    params = {"PROXY_PORT": listen_port(cfg)}
+    record = os.path.join(GUARD_DIR, "originals", "claude")
+    try:
+        with open(record, encoding="utf-8") as stream:
+            binary = stream.read().strip()
+        if os.path.isabs(binary) and os.path.isfile(binary) and os.access(binary, os.X_OK) and not _is_wrapper_target(binary):
+            params["EXT_BIN_PATH"] = os.path.realpath(binary)
+    except FileNotFoundError:
+        pass
+    return params
 
 
 def cmd_sandbox(cfg, profile, argv, skip_verify=False):
-    """在 XNU 沙盒里跑命令：先核验通道，再 sandbox-exec。"""
+    """在 XNU 沙盒里跑命令：先核验通道，再 sandbox-exec（避免与 IP Guard 嵌套崩溃）。"""
     prof = os.path.join(PROFILE_DIR, f"claude_{profile}.sb")
+    if profile == "paranoid":
+        installed_ide = os.path.join(GUARD_DIR, "claude_code_ide.sb")
+        if os.path.isfile(installed_ide):
+            prof = installed_ide
     if not os.path.exists(prof):
         print(f"没有这个 profile：{prof}", file=sys.stderr)
         return 2
+
+    lock_reason = forced_lock()
+    if lock_reason:
+        print(f"⛔ 专属通道已锁定：{lock_reason}", file=sys.stderr)
+        return 1
 
     res = {"ok": True, "node": "-", "ip": "", "loc": "-", "reasons": []}
     if not skip_verify:
@@ -838,45 +1458,62 @@ def cmd_sandbox(cfg, profile, argv, skip_verify=False):
                 print(f"   - {r}", file=sys.stderr)
             return 1
 
-    env = dict(os.environ)
-    proxy = f"http://{cfg['listen_host']}:{cfg['listen_port']}"
-    if not skip_verify and (not port_open(cfg["listen_host"], cfg["listen_port"]) or forced_lock()):
+    try:
+        host, port, http_proxy, socks_proxy = _proxy_env_urls(cfg)
+    except ValueError as exc:
+        print(f"⛔ {exc}", file=sys.stderr)
+        return 1
+    if not all(_bridge_running(cfg)[:2]) or forced_lock():
         print("请先启动并解锁专属通道", file=sys.stderr)
         return 1
-    env["HTTP_PROXY"] = env["http_proxy"] = proxy
-    env["HTTPS_PROXY"] = env["https_proxy"] = proxy
-    env["ALL_PROXY"] = env["all_proxy"] = f"socks5h://{cfg['listen_host']}:{cfg['listen_port']}"
+
+    env = dict(os.environ)
+    env["HTTP_PROXY"] = env["http_proxy"] = http_proxy
+    env["HTTPS_PROXY"] = env["https_proxy"] = http_proxy
+    env["ALL_PROXY"] = env["all_proxy"] = socks_proxy
     env["NO_PROXY"] = env["no_proxy"] = "localhost,127.0.0.1,::1"
-    env["TZ"] = cfg["tz"]
+    env["TZ"] = validate_tz(cfg.get("tz"))
     env["LANG"] = cfg["lang"]
     env["LC_ALL"] = cfg["lang"]
-    env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+    env.pop("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", None)
+    env["DISABLE_TELEMETRY"] = "1"
+    env["DISABLE_ERROR_REPORTING"] = "1"
+    env["DISABLE_AUTOUPDATER"] = "1"
+    env["DO_NOT_TRACK"] = "1"
+    env["CLAUDE_CODE_ATTRIBUTION_HEADER"] = "0"
 
-    proj = _safe_project_dir()
-    p1, p2, p3 = _ancestors(proj)
-    # 被执行的 claude 二进制所在目录（原版 EXT_BIN_DIR）
-    import shutil
+    # Resolve target binary; if IP Guard's claude_cli_sandbox.sh wrapper is active,
+    # unwrap to the real binary so sandbox-exec is applied once instead of nesting (rc=71).
     bin_path = shutil.which(argv[0]) or argv[0]
-    ext_bin = os.path.dirname(os.path.realpath(bin_path))
-    e1, e2, e3 = _ancestors(ext_bin)
-    cmd = [
-        "/usr/bin/sandbox-exec",
-        "-D", f"HOME_DIR={HOME}",
-        "-D", f"PROJECT_DIR={proj}",
-        "-D", f"PROJECT_P1={p1}",
-        "-D", f"PROJECT_P2={p2}",
-        "-D", f"PROJECT_P3={p3}",
-        "-D", f"EXT_BIN_DIR={ext_bin}",
-        "-D", f"EXT_P1={e1}",
-        "-D", f"EXT_P2={e2}",
-        "-D", f"EXT_P3={e3}",
-        "-D", f"IDE_PORT={cfg['listen_port']}",
-        "-f", prof,
-        "--",
-    ] + argv
+    launch_argv = list(argv)
+    proj = _safe_project_dir()
+    if _is_wrapper_target(bin_path):
+        real_claude = _resolve_real_claude_bin()
+        if real_claude:
+            launch_argv[0] = real_claude
+            bin_path = real_claude
+        elif not _is_sandboxed():
+            # Wrapper will apply sandbox-exec itself after our proxy/lock checks passed.
+            print(f"🛡 沙盒档位 {profile}（经由 IP Guard 包装器）｜通道 {res.get('node')} / {mask(res.get('ip'))} {res.get('loc')}",
+                  file=sys.stderr)
+            try:
+                os.chdir(proj)
+                os.execvpe(launch_argv[0], launch_argv, env)
+            except OSError as e:
+                print(f"启动失败：{e}", file=sys.stderr)
+                return 1
+
+    if _is_sandboxed():
+        print("当前进程已在沙盒中，无法确认所选规则；请从宿主启动", file=sys.stderr)
+        return 1
+
+    env["CLAUDE_XNU_SANDBOXED"] = "1"
+    cmd = project_permissions.sandbox_args(prof, proj, proxy_port=port, executable=bin_path)
+    cmd.extend(["--", *launch_argv])
     print(f"🛡 沙盒档位 {profile}｜通道 {res.get('node')} / {mask(res.get('ip'))} {res.get('loc')}",
           file=sys.stderr)
     try:
+        os.chdir(proj)
         os.execvpe(cmd[0], cmd, env)
     except OSError as e:
         print(f"启动失败：{e}", file=sys.stderr)
@@ -891,79 +1528,161 @@ def cmd_sandbox_test(profile):
         print(f"没有这个 profile：{prof}", file=sys.stderr)
         return 2
     proj = _safe_project_dir()
-    p1, p2, p3 = _ancestors(proj)
-    b1, b2, b3 = _ancestors("/usr/local/bin")
-    cmd = ["/usr/bin/sandbox-exec",
-           "-D", f"HOME_DIR={HOME}",
-           "-D", f"PROJECT_DIR={proj}",
-           "-D", f"PROJECT_P1={p1}", "-D", f"PROJECT_P2={p2}", "-D", f"PROJECT_P3={p3}",
-           "-D", f"EXT_BIN_DIR=/usr/local/bin",
-           "-D", f"EXT_P1={b1}", "-D", f"EXT_P2={b2}", "-D", f"EXT_P3={b3}",
-           "-D", "IDE_PORT=10808",
-           "-f", prof, "--", "/usr/bin/python3", test, profile]
-    return subprocess.run(cmd).returncode
+    py = _find_python3()
+    port = listen_port(load_cfg())
+    cmd = project_permissions.sandbox_args(prof, proj, proxy_port=port, executable=py)
+    cmd.extend(["--", py, "-I", "-B", "-S", "-", profile, str(port)])
+    with open(test, "rb") as source:
+        return subprocess.run(cmd, stdin=source, cwd=proj).returncode
 
 
 
-GUARD_DIR = os.path.expanduser("~/.local/share/claude-channel")
+GUARD_DIR = STATE_DIR
 CHECK_CACHE_PATH = os.path.join(GUARD_DIR, "checks.json")
 TELEMETRY_DOMAINS = ["sentry.io", "ingest.sentry.io", "statsig.com",
                      "statsigapi.net", "segment.io", "segment.com"]
 
 
-def _safe_project_dir():
-    """GUI 进程 cwd 可能是 "/"，沙盒里 (subpath "/") 会直接判非法 → 退到工作区。"""
-    cwd = os.getcwd()
-    if cwd in ("/", HOME, "/Users"):
+def _is_unsafe_project_dir(path):
+    try:
+        project = project_permissions.project_path(path)
+    except (ValueError, TypeError, OSError, RuntimeError):
+        return True
+    for private in (CFG_DIR, CFG_PATH, STATE_DIR, GUARD_DIR):
+        protected = os.path.realpath(private)
+        if os.path.commonpath((project, protected)) in (str(project), protected):
+            return True
+    return False
+
+
+def _safe_project_dir(cwd=None):
+    """拒绝高危目录（/、/Users、$HOME 及其祖先、系统目录与敏感配置目录），回退至专属工作区。"""
+    raw = os.getcwd() if cwd is None else cwd
+    if _is_unsafe_project_dir(raw):
         ws = os.path.join(HOME, "ClaudeWorkspace")
-        os.makedirs(ws, exist_ok=True)
-        return ws
-    return cwd
+        os.makedirs(ws, mode=0o700, exist_ok=True)
+        if os.path.islink(ws) or _is_unsafe_project_dir(ws):
+            raise ValueError("默认工作区目录不安全，请选择独立项目目录")
+        return os.path.realpath(ws)
+    return os.path.realpath(os.path.expanduser(raw))
 
 
 def listen_port(cfg):
     try:
-        return int(cfg.get("listen_port") or 10808)
+        port = int((cfg or {}).get("listen_port") or 10808)
+        if 1 <= port <= 65535:
+            return port
     except Exception:
-        return 10808
+        pass
+    return 10808
 
 
-def _sb_selftest(profile, script, cfg=None):
-    """跑原版验收脚本，通过返回 True。"""
-    prof = os.path.join(PROFILE_DIR, f"claude_{profile}.sb")
-    ref = os.path.join(PROFILE_DIR, "reference", script)
-    if not (os.path.exists(prof) and os.path.exists(ref)):
-        return None
+def _resolve_daemon_profile(name):
+    """Locate a daemon Seatbelt profile (.sb) across installed and bundled paths."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    cands = [
+        os.path.join(here, "daemon", "profiles", name),
+        os.path.join(here, "..", "daemon", "profiles", name),
+        os.path.join(GUARD_DIR, "daemon", "profiles", name),
+        os.path.join(GUARD_DIR, name),
+    ]
+    for cand in cands:
+        if cand and os.path.isfile(cand):
+            return os.path.abspath(cand)
+    return ""
+
+
+def _active_daemon_profile(name):
+    profile = os.path.join(GUARD_DIR, name)
+    if os.path.isfile(profile):
+        status = _json_object(os.path.join(GUARD_DIR, "status.json"))
+        if status.get("credential_store_version") == 2 and status.get("pid") and status["pid"] == _launchd_pid(GUARD_LABEL):
+            return profile
+    return _resolve_daemon_profile(name)
+
+
+def _compile_sb_profile(profile_path, extra_params=None):
+    """Compile-test a macOS Seatbelt profile with sandbox-exec -f <file> -D HOME_DIR=<home> -- /usr/bin/true."""
+    if not profile_path or not os.path.isfile(profile_path):
+        return False, f"未找到 {os.path.basename(profile_path or '沙盒规则')}"
+    cmd = ["/usr/bin/sandbox-exec", "-f", profile_path, "-D", f"HOME_DIR={HOME}"]
+    for key, val in (extra_params or {}).items():
+        cmd.extend(["-D", f"{key}={val}"])
+    cmd.extend(["--", "/usr/bin/true"])
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        if r.returncode == 0:
+            return True, ""
+        lines = (r.stderr or r.stdout or "").strip().splitlines()
+        detail = lines[-1] if lines else f"退出码 {r.returncode}"
+        return False, f"规则编译失败（{detail}）"
+    except Exception as exc:
+        return False, f"规则校验异常：{exc}"
+
+
+_CLEAN_IDE_SB_PROBE = r"""
+import ctypes, errno, os, socket, subprocess, sys
+
+upstream_port = int(sys.argv[1])
+home = os.path.expanduser("~")
+
+# 1. Verify hardware UUID via sysctl is blocked.
+libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+sz = ctypes.c_size_t(64)
+buf = ctypes.create_string_buffer(64)
+assert libc.sysctlbyname(b"kern.uuid", buf, ctypes.byref(sz), None, 0) != 0, "kern.uuid exposed"
+
+# 2. Verify ioreg process execution is blocked.
+try:
+    r = subprocess.run(["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"], capture_output=True, timeout=5)
+    assert r.returncode != 0 and b"IOPlatformUUID" not in r.stdout, "ioreg exposed"
+except PermissionError:
+    pass
+
+# 3. Verify Mihomo upstream port cannot be reached directly from inside sandbox.
+s = socket.socket()
+try:
+    rc = s.connect_ex(("127.0.0.1", upstream_port))
+finally:
+    s.close()
+assert rc in (errno.EPERM, errno.EACCES), f"upstream port {upstream_port} reachable: errno={rc}"
+
+# 4. Verify $HOME and /Applications directory listing are denied.
+for target in (home, "/Applications"):
+    blocked = False
+    try:
+        os.listdir(target)
+    except PermissionError:
+        blocked = True
+    assert blocked, f"directory exposed: {target}"
+"""
+
+
+def _ide_sb_selftest(cfg=None):
+    """Clean-room inline sandbox verification without staging temp scripts in PROJECT_DIR."""
+    installed = os.path.join(GUARD_DIR, "claude_code_ide.sb")
+    prof = installed if os.path.isfile(installed) else os.path.join(PROFILE_DIR, "claude_paranoid.sb")
+    if not os.path.isfile(prof):
+        return False, "未找到 IDE 沙盒规则"
     proj = _safe_project_dir()
-    p1, p2, p3 = _ancestors(proj)
-    b1, b2, b3 = _ancestors("/usr/local/bin")
-    # 原版 profile 把 $HOME 全封，只放行 PROJECT_DIR —— 脚本必须先落到放行目录里
-    staged = os.path.join(proj, "." + os.path.basename(ref))
+    py = _find_python3()
     try:
-        with open(ref, "rb") as src, open(staged, "wb") as dst:
-            dst.write(src.read())
-    except OSError as e:
-        log(f"WARN: 沙盒自检脚本暂存失败 {e}")
-        return None
-    cmd = ["/usr/bin/sandbox-exec",
-           "-D", f"HOME_DIR={HOME}", "-D", f"PROJECT_DIR={proj}",
-           "-D", f"PROJECT_P1={p1}", "-D", f"PROJECT_P2={p2}", "-D", f"PROJECT_P3={p3}",
-           "-D", "EXT_BIN_DIR=/usr/local/bin", "-D", f"EXT_P1={b1}", "-D", f"EXT_P2={b2}",
-           "-D", f"EXT_P3={b3}", "-D", f"IDE_PORT={listen_port(cfg)}",
-           "-f", prof, "--", "/usr/bin/python3", staged]
+        upstream_port = int((cfg or {}).get("upstream_port") or 7890)
+    except Exception:
+        upstream_port = 7890
+    cmd = project_permissions.sandbox_args(prof, proj, proxy_port=listen_port(cfg), executable=py)
+    cmd.extend(["--", py, "-I", "-B", "-S", "-c", _CLEAN_IDE_SB_PROBE, str(upstream_port)])
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
-        if r.returncode != 0:
-            log(f"selftest {script}: rc={r.returncode} {r.stderr.strip()[-200:]}")
-        return r.returncode == 0
-    except Exception as e:
-        log(f"selftest {script} 异常: {e}")
-        return False
-    finally:
-        try:
-            os.remove(staged)
-        except OSError:
-            pass
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        if r.returncode == 0:
+            return True, ""
+        err = (r.stderr or r.stdout or "").strip()
+        log(f"selftest ide_sandbox: rc={r.returncode} {err[-200:]}")
+        last = err.splitlines()[-1] if err else f"rc={r.returncode}"
+        return False, last
+    except Exception as exc:
+        log(f"selftest ide_sandbox 异常: {exc}")
+        return False, str(exc)
 
 
 def is_proxy_node(node):
@@ -977,37 +1696,31 @@ def is_recommended_node(cfg, name):
 
 
 def collect_checks(cfg):
-    """原版七项「全链路安全穿透核验」的 mihomo 版。"""
+    """七项「全链路安全穿透核验」（mihomo 版）。"""
     items = []
 
     def add(key, title, state, detail):
         items.append({"key": key, "title": title, "state": state, "detail": detail})
 
-    # 1 桌面端零信任沙盒
-    has_desktop_app = os.path.exists("/Applications/Claude.app")
-    if not has_desktop_app:
-        add("desktop_sandbox", "桌面端 XNU 零信任沙盒", "na", "未安装 Claude 桌面版")
-    else:
-        ok = _sb_selftest("paranoid", "zero_trust_ok.py", cfg)
-        add("desktop_sandbox", "桌面端 XNU 零信任沙盒", "ok" if ok else "fail",
-            "隐藏 $HOME / Applications / 硬件指纹" if ok else "自检未通过")
+    # 1 桌面端零信任沙盒：实测编译 claude_desktop.sb
+    desk_sb = _active_daemon_profile("claude_desktop.sb")
+    ok, err = _compile_sb_profile(desk_sb, _desktop_profile_params(cfg))
+    add("desktop_sandbox", "桌面端 XNU 零信任沙盒", "ok" if ok else "fail",
+        "claude_desktop.sb 编译校验通过" if ok else err)
 
-    # 2 IDE 沙盒
-    ok = _sb_selftest("paranoid", "ide_sb_ok.py", cfg)
+    # 2 IDE 沙盒：Clean-room 内联穿透核验（无临时文件竞争）
+    ok, err = _ide_sb_selftest(cfg)
     add("ide_sandbox", "Claude Code / IDE 内核沙盒", "ok" if ok else "fail",
-        "ioreg UUID / kern.uuid / 7890 全部隔离" if ok else "自检未通过")
+        "本次探测已拦截硬件标识、上游代理端口直连及主目录和 /Applications 的目录枚举。" if ok else (f"自检未通过：{err}" if err else "自检未通过"))
 
-    # 3 更新沙盒
-    upd = os.path.join(GUARD_DIR, "claude_updater.sb")
-    if not has_desktop_app:
-        add("updater_sandbox", "离线更新沙盒（ShipIt）", "na", "未安装 Claude 桌面版")
-    else:
-        add("updater_sandbox", "离线更新沙盒（ShipIt）",
-            "ok" if os.path.exists(upd) else "fail",
-            "规则已铺开" if os.path.exists(upd) else "未找到 claude_updater.sb")
+    # 3 更新沙盒：实测编译 claude_updater.sb
+    upd_sb = _active_daemon_profile("claude_updater.sb")
+    ok, err = _compile_sb_profile(upd_sb)
+    add("updater_sandbox", "离线更新沙盒（ShipIt）", "ok" if ok else "fail",
+        "claude_updater.sb 编译校验通过" if ok else err)
 
     # 4 住宅出口
-    st = fresh_state(cfg) or verify(cfg)
+    st = verify(cfg)
     if st.get("ok"):
         add("egress", "住宅出口实时核验", "ok",
             f"{mask(st.get('ip',''))} {st.get('loc','')}/{st.get('colo','')} · {st.get('node','')}")
@@ -1016,9 +1729,11 @@ def collect_checks(cfg):
 
     # 5 Stripe 收银台链路
     try:
+        if not all(_bridge_running(cfg)[:2]) or forced_lock():
+            raise ValueError("专属通道未就绪")
         r = subprocess.run(
-            ["/usr/bin/curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}",
-             "--max-time", "10", "-x", f"http://{cfg['listen_host']}:{cfg['listen_port']}",
+            ["/usr/bin/curl", "-q", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "--noproxy", "",
+             "--max-time", "10", "-x", _proxy_env_urls(cfg)[2],
              "https://js.stripe.com/v3/"],
             capture_output=True, text=True, timeout=14)
         code = (r.stdout or "").strip()
@@ -1044,26 +1759,19 @@ def collect_checks(cfg):
 
     # 7 CLI / IDE 接管
     wrapper = os.path.join(GUARD_DIR, "claude_cli_sandbox.sh")
-    links = [p for p in ("/opt/homebrew/bin/claude", os.path.expanduser("~/.local/bin/claude"))
-             if os.path.lexists(p)]
+    links = [p for p in _CLI_WRAPPER_LOCATIONS if os.path.lexists(p)]
     taken = [p for p in links if os.path.realpath(p) == os.path.realpath(wrapper)]
     settings_ok = False
     try:
         sp = os.path.expanduser("~/.claude/settings.json")
-        obj = json.load(open(sp, encoding="utf-8"))
+        obj = _json_object(sp)
         env = obj.get("env") or {}
-        settings_ok = str(cfg["listen_port"]) in str(env.get("HTTPS_PROXY", ""))
+        settings_ok = env.get("HTTPS_PROXY") == _proxy_env_urls(cfg)[2]
     except Exception:
         pass
-    guard_running = False
-    try:
-        r = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/app.alma.claude-channel-guard"],
-                           capture_output=True, text=True, timeout=5)
-        guard_running = r.returncode == 0
-    except Exception:
-        pass
+    guard_running = bool(_launchd_pid(GUARD_LABEL))
 
-    if taken and settings_ok:
+    if guard_running and taken and len(taken) == len(links) and settings_ok:
         add("cli_takeover", "CLI + IDE 沙盒接管", "ok",
             "claude 已指向包装器，settings.json 已锁定 127.0.0.1:%d" % listen_port(cfg))
     elif guard_running:
@@ -1085,30 +1793,34 @@ def cmd_checks(cfg, as_json=False, cached=False):
     data = None
     if cached and os.path.exists(CHECK_CACHE_PATH):
         try:
-            obj = json.load(open(CHECK_CACHE_PATH, encoding="utf-8"))
-            if isinstance(obj, dict) and obj.get("items"):
+            obj = _json_object(CHECK_CACHE_PATH)
+            expected = {"desktop_sandbox", "ide_sandbox", "updater_sandbox", "egress", "stripe", "telemetry", "cli_takeover"}
+            if (obj.get("version") == 3 and isinstance(obj.get("items"), list) and len(obj["items"]) == len(expected)
+                    and {i["key"] for i in obj["items"]} == expected
+                    and all(i.get("state") in ("ok", "na", "off", "fail", "warn") for i in obj["items"])):
                 data = obj
         except Exception:
             data = None
     if data is None:
         try:
             data = collect_checks(cfg)
-            os.makedirs(GUARD_DIR, exist_ok=True)
-            with open(CHECK_CACHE_PATH + ".tmp", "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False)
-            os.replace(CHECK_CACHE_PATH + ".tmp", CHECK_CACHE_PATH)
+            data["version"] = 3
+            _ensure_private_dir(GUARD_DIR)
+            write_json(CHECK_CACHE_PATH, data, mode=0o600)
         except Exception as e:
-            data = {"ts": int(time.time()), "items": [], "error": str(e)}
+            data = {"ts": int(time.time()), "items": [{"key": "checks", "title": "安全核验",
+                    "state": "fail", "detail": str(e)}]}
+    passed = bool(data["items"]) and all(i["state"] in ("ok", "na", "off") for i in data["items"])
     if as_json:
         print(json.dumps(data, ensure_ascii=False, indent=2))
-        return 0
+        return 0 if passed else 1
     icon = {"ok": "✓", "warn": "⚠", "fail": "✗", "na": "–", "off": "○"}
     print("全链路安全穿透核验")
     print("-" * 46)
     for it in data["items"]:
         print(f"{icon.get(it['state'], '?')} {it['title']}")
         print(f"    {it['detail']}")
-    return 0 if all(i["state"] in ("ok", "na", "off") for i in data["items"]) else 1
+    return 0 if passed else 1
 
 
 GUARD_LABEL = "app.alma.claude-channel-guard"
@@ -1175,110 +1887,334 @@ def cmd_switch(cfg, node):
     return 0
 
 
-def cmd_bind(cfg, node, do_switch=False):
-    """绑定/改绑唯一放行住宅节点（原版「节点换绑」）。"""
-    if do_switch:
-        try:
-            api_put(cfg, "/proxies/" + quote(cfg["group"], safe=""), {"name": node})
-        except Exception as e:
-            print(f"切换节点失败：{e}", file=sys.stderr)
-            return 1
+def _bridge_checks_each_connection(cfg):
+    listening, running, _, pid = _bridge_running(cfg)
+    return listening and running and runtime_evidence.bridge_matches(sys.modules[__name__], pid)
+
+
+def _bind_node(cfg, node, do_switch, claude_only):
+    path = "/proxies/" + quote(cfg["group"], safe="")
     changed = {**cfg, "bound_node": node}
     if cfg.get("bound_node") != node:
         changed.pop("bound_ip", None)
-    res = verify(changed, all_hosts=True)
-    if not res["ok"]:
-        print("未保存绑定：" + "；".join(res["reasons"]), file=sys.stderr)
-        return 1
-    write_json(CFG_PATH, changed)
-    save_state(res)
-    print(f"已{'切换并' if do_switch else ''}绑定唯一放行节点：{node}")
-    return 0
+    reply = {"ok": False}
+    previous = ""
+    switch_attempted = False
+    try:
+        if claude_only and not _bridge_checks_each_connection(cfg):
+            reply["bridge_update_required"] = True
+            raise ValueError("请先更新并重启专属通道，再仅换绑 Claude。")
+        if do_switch:
+            selector = api_get(cfg, path)
+            previous = selector.get("now")
+            if selector.get("type") != "Selector" or not previous or node not in (selector.get("all") or ()):
+                raise ValueError("请选择此策略组中仍可使用的节点。")
+            if previous != node:
+                switch_attempted = True
+                api_put(cfg, path, {"name": node})
+        res = verify(changed, all_hosts=True)
+        checks = {item["host"]: item for item in res["checks"]}
+        stripe = checks.get(STRIPE_HOST, {})
+        stripe_only_failed = (not stripe.get("ok") and STRIPE_HOST in checks and
+                              all(checks.get(host, {}).get("ok") is True for host in PROBE_HOSTS[:2]))
+        if stripe_only_failed:
+            reply["stripe_warning"] = stripe["detail"]
+            reply["can_bind_claude_only"] = True
+            if not claude_only:
+                reply["bridge_update_required"] = not _bridge_checks_each_connection(cfg)
+        if not res["ok"] and not (claude_only and stripe_only_failed):
+            raise ValueError("；".join(res["reasons"]) or "节点核验未通过。")
+        if load_cfg() != cfg or group_now(cfg) != node:
+            raise ValueError("核验期间配置或当前节点已变更，请刷新后重试。")
+        if claude_only and not _bridge_checks_each_connection(cfg):
+            reply["bridge_update_required"] = True
+            raise ValueError("核验期间运行的通道已变更，请更新通道后重试。")
+        save_cfg(changed)
+    except (ValueError, OSError, mihomo.ControllerError) as exc:
+        reply["error"] = str(exc)
+        if switch_attempted:
+            try:
+                current = group_now(cfg)
+                if current == node:
+                    api_put(cfg, path, {"name": previous})
+                    current = group_now(cfg)
+                reply["rollback"] = "restored" if current == previous else "changed_elsewhere"
+            except (ValueError, OSError, mihomo.ControllerError):
+                reply["rollback"] = "unconfirmed"
+        return reply
+
+    if res["ok"]:
+        try:
+            save_state(res)
+        except OSError as exc:
+            log(f"保存换绑核验快照失败：{exc}")
+    reply["ok"] = True
+    reply.pop("can_bind_claude_only", None)
+    return reply
+
+
+def cmd_bind(cfg, node, do_switch=False, *, claude_only=False, as_json=False):
+    """Commit a verified node, restoring the previous selector on failure."""
+    try:
+        with _open_private_append(os.path.join(STATE_DIR, ".bind.lock")) as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if load_cfg() != cfg:
+                raise ValueError("绑定配置已变更，请刷新后重试。")
+            reply = _bind_node(cfg, node, do_switch, claude_only)
+    except (ValueError, OSError, mihomo.ControllerError) as exc:
+        reply = {"ok": False, "error": str(exc)}
+    if as_json:
+        print(json.dumps(reply, ensure_ascii=False))
+    elif reply["ok"]:
+        print(f"已{'切换并' if do_switch else ''}绑定唯一放行节点：{node}")
+        if reply.get("stripe_warning"):
+            print("Stripe 未通过核验，仍受通道保护规则限制：" + reply["stripe_warning"])
+    else:
+        print("未保存绑定：" + reply["error"], file=sys.stderr)
+        rollback = {"restored": "已恢复切换前的节点。", "unconfirmed": "无法确认已恢复，请检查策略组。",
+                    "changed_elsewhere": "策略组已在外部切换，保留其当前选择。"}
+        if reply.get("rollback") in rollback:
+            print(rollback[reply["rollback"]], file=sys.stderr)
+    return 0 if reply["ok"] else 1
 
 
 def _guard_daemon_dir(explicit=None):
-    """按优先级找守护进程源码目录：显式参数 > 环境变量 > 已安装 > 同目录 daemon/。"""
-    cands = [explicit, os.environ.get("CLAUDE_GUARD_DIR"),
-             os.path.join(os.path.dirname(os.path.abspath(__file__)), "daemon"),
-             os.path.join(HOME, ".local/share/claude-channel/daemon"),
-             os.path.join(HOME, "Library/Application Support/ClaudeChannel/daemon")]
-    for cand in cands:
-        if cand and os.path.isdir(cand) and os.path.exists(os.path.join(cand, "claude_ip_guard.py")):
-            return os.path.abspath(cand)
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = [explicit] if explicit else [os.path.join(here, "daemon"), os.path.join(here, "..", "daemon"),
+                                                os.path.join(GUARD_DIR, "daemon")]
+    for candidate in candidates:
+        if os.path.isfile(os.path.join(candidate, "claude_ip_guard.py")):
+            return os.path.abspath(candidate)
     return ""
 
 
-def _restore_settings_env():
-    """还原 ~/.claude/settings.json 里被守护注入的代理，备份后删干净。"""
-    import shutil
-    sp = os.path.expanduser("~/.claude/settings.json")
+_CLI_WRAPPER_LOCATIONS = (
+    "/opt/homebrew/bin/claude",
+    os.path.expanduser("~/.local/bin/claude"),
+    "/usr/local/bin/claude",
+)
+
+_IDE_SETTINGS_PATHS = (
+    os.path.join(HOME, "Library/Application Support/Code/User/settings.json"),
+    os.path.join(HOME, "Library/Application Support/Cursor/User/settings.json"),
+    os.path.join(HOME, "Library/Application Support/Windsurf/User/settings.json"),
+    os.path.join(HOME, "Library/Application Support/Trae/User/settings.json"),
+)
+
+def _json_object(path):
+    if os.path.islink(path):
+        raise ValueError(f"不修改符号链接配置：{path}")
     try:
-        obj = json.load(open(sp, encoding="utf-8"))
-    except Exception:
-        return
-    env = obj.get("env") or {}
-    dirty = [k for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
-                         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC") if k in env]
-    if not dirty:
-        return
-    try:
-        shutil.copy2(sp, sp + ".bak-claude-channel")
-        for k in dirty:
-            env.pop(k, None)
-        if env:
-            obj["env"] = env
-        else:
-            obj.pop("env", None)
-        tmp = sp + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(obj, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, sp)
-        print(f"已从 settings.json 移除 {len(dirty)} 个代理注入项")
-    except OSError as e:
-        print(f"⚠️ 清理 settings.json 失败：{e}")
+        with open(path, encoding="utf-8") as stream:
+            obj = json.load(stream)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(obj, dict):
+        raise ValueError(f"无效的 JSON 对象：{path}")
+    return obj
+
+
+@contextmanager
+def _guard_records(name):
+    originals = os.path.join(GUARD_DIR, "originals")
+    _ensure_private_dir(originals)
+    with _open_private_append(os.path.join(originals, ".recovery.lock")) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        path = os.path.join(originals, name)
+        yield path, _json_object(path)
+
+
+def apply_guard_settings(path, updates, *, env=False):
+    """Record previous values before changing only the fields managed by the guard."""
+    with _guard_records("settings.json") as (journal, records):
+        obj = _json_object(path)
+        fields = obj.setdefault("env", {}) if env else obj
+        if not isinstance(fields, dict):
+            raise ValueError(f"env 必须是 JSON 对象：{path}")
+        new = path not in records
+        saved = records.setdefault(path, {})
+        changed = False
+        for key, value in updates.items():
+            if fields.get(key) == value:
+                continue
+            if key not in saved or fields.get(key) != saved[key]["applied"]:
+                saved[key] = {"original": fields[key]} if key in fields else {}
+            saved[key]["applied"] = value
+            fields[key] = value
+            changed = True
+        if changed or new:
+            write_json(journal, records)
+        if changed:
+            write_json(path, obj)
+        return changed
+
+
+def _restore_guard_settings(path, *, env=False, legacy=None):
+    if not os.path.isfile(path):
+        return 0
+    with _guard_records("settings.json") as (journal, records):
+        obj = _json_object(path)
+        fields = obj.get("env", {}) if env else obj
+        if not isinstance(fields, dict):
+            return 0
+        saved = records.get(path)
+        if saved is None:
+            saved = {k: {"applied": v} for k, v in (legacy or {}).items()}
+        changed = 0
+        for key, item in saved.items():
+            if key in fields and fields[key] == item["applied"]:
+                if "original" in item:
+                    fields[key] = item["original"]
+                else:
+                    del fields[key]
+                changed += 1
+        if changed:
+            if env and not fields:
+                obj.pop("env", None)
+            write_json(path, obj)
+        if records.get(path) or changed:
+            records[path] = {}
+            write_json(journal, records)
+        return changed
+
+
+def _restore_settings_env(cfg):
+    path = os.path.join(HOME, ".claude/settings.json")
+    fields = _json_object(path).get("env", {})
+    legacy = {}
+    if isinstance(fields, dict):
+        for candidate in (cfg, DEFAULTS):
+            _, _, http_url, socks_url = _proxy_env_urls(candidate)
+            if fields.get("HTTPS_PROXY") != http_url or fields.get("HTTP_PROXY") != http_url:
+                continue
+            for key, value in (("HTTP_PROXY", http_url), ("HTTPS_PROXY", http_url), ("ALL_PROXY", socks_url),
+                               ("NO_PROXY", "localhost,127.0.0.1,::1")):
+                legacy[key] = legacy[key.lower()] = value
+            legacy.update(CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_TELEMETRY="1",
+                          DISABLE_ERROR_REPORTING="1", DISABLE_AUTOUPDATER="1", DO_NOT_TRACK="1",
+                          CLAUDE_CODE_ATTRIBUTION_HEADER="0", CLAUDE_CODE_DISABLE_TERMINAL_TITLE="1")
+            break
+    return _restore_guard_settings(path, env=True, legacy=legacy)
+
+
+def _restore_ide_wrappers():
+    restored = []
+    for path in _IDE_SETTINGS_PATHS:
+        if not os.path.isfile(path):
+            continue
+        key = "claudeCode.claudeProcessWrapper"
+        try:
+            value = _json_object(path).get(key)
+        except ValueError:
+            # Editors also support JSONC. We only ever enrolled valid JSON files.
+            with _guard_records("settings.json") as (_, records):
+                if records.get(path):
+                    raise
+            continue
+        legacy = {key: value} if _is_wrapper_target(value) else {}
+        if _restore_guard_settings(path, legacy=legacy):
+            restored.append(path)
+    return restored
+
+
+def take_over_cli(link, wrapper):
+    """Record the executable or relative symlink before replacing its directory entry."""
+    with _guard_records("links.json") as (journal, records):
+        if _is_wrapper_target(link) or not os.path.isfile(link) or not os.access(link, os.X_OK):
+            return False
+        originals = os.path.dirname(journal)
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(link)) as stage:
+            staged = os.path.join(stage, "claude")
+            os.symlink(wrapper, staged)
+            if os.path.islink(link):
+                entry = {"symlink": os.readlink(link)}
+                resolved = os.path.realpath(link)
+            else:
+                with tempfile.NamedTemporaryFile(prefix="cli-", dir=originals, delete=False) as out:
+                    resolved = out.name
+                try:
+                    shutil.copy2(link, resolved)
+                except BaseException:
+                    os.unlink(resolved)
+                    raise
+                entry = {"file": os.path.basename(resolved)}
+            records[link] = entry
+            write_json(journal, records)
+            _write_private_text(os.path.join(originals, "claude"), resolved)
+            os.replace(staged, link)
+        return True
+
+
+def _restore_cli_wrappers():
+    restored = []
+    with _guard_records("links.json") as (journal, records):
+        for link in _CLI_WRAPPER_LOCATIONS:
+            if not os.path.islink(link) or not _is_wrapper_target(link):
+                continue
+            entry = records.get(link)
+            if entry is None:
+                # A user alias may resolve through another enrolled executable. Only
+                # directly installed legacy wrapper links lack a recovery record.
+                raw = os.readlink(link)
+                target = os.path.normpath(os.path.join(os.path.dirname(link), raw))
+                if os.path.basename(target) != "claude_cli_sandbox.sh" or not _is_wrapper_target(target):
+                    continue
+            original = entry.get("symlink") if isinstance(entry, dict) else entry
+            with tempfile.TemporaryDirectory(dir=os.path.dirname(link)) as stage:
+                staged = os.path.join(stage, "claude")
+                if isinstance(entry, dict) and "file" in entry:
+                    name = entry["file"]
+                    if not isinstance(name, str) or os.path.basename(name) != name or not name.startswith("cli-"):
+                        raise ValueError(f"无效的恢复记录：{link}")
+                    shutil.copy2(os.path.join(os.path.dirname(journal), name), staged)
+                else:
+                    if not original or (not isinstance(entry, dict) and _is_wrapper_target(original) and original not in records):
+                        original = _resolve_real_claude_bin()
+                    if not original:
+                        raise ValueError(f"缺少原始 Claude 路径，已保留包装器与恢复记录：{link}")
+                    os.symlink(original, staged)
+                os.replace(staged, link)
+            restored.append(link)
+            records.pop(link, None)
+            write_json(journal, records)
+            if isinstance(entry, dict) and "file" in entry:
+                os.unlink(os.path.join(os.path.dirname(journal), entry["file"]))
+    return restored
 
 
 def cmd_guard(cfg, action, daemon_dir=None):
     """启动/停止 1:1 守护进程（LaunchAgent）。"""
-    import shutil
     uid = os.getuid()
 
     if action == "status":
-        r = subprocess.run(["launchctl", "print", f"gui/{uid}/{GUARD_LABEL}"],
-                           capture_output=True, text=True)
-        state = "running" if r.returncode == 0 else "stopped"
+        state = "running" if _launchd_pid(GUARD_LABEL) else "stopped"
         st = fresh_state(cfg) or {}
         print(f"guard = {state}   unlocked = {st.get('ok')}   lock.flag = "
               f"{'有' if os.path.exists(LOCK_FLAG) else '无'}")
         return 0
 
     if action == "off":
-        subprocess.run(["launchctl", "bootout", f"gui/{uid}/{GUARD_LABEL}"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _bootout(GUARD_LABEL)
         if os.path.exists(GUARD_PLIST):
             os.remove(GUARD_PLIST)
-        _restore_settings_env()
-        # 还原 claude 软链
-        rec = os.path.join(GUARD_DIR, "originals", "claude")
-        if os.path.exists(rec):
-            real = open(rec, encoding="utf-8").read().strip()
-            link = "/opt/homebrew/bin/claude"
-            if real and os.path.exists(real) and os.path.lexists(link):
-                try:
-                    os.remove(link)
-                    os.symlink(real, link)
-                    print(f"已还原 {link} → {real}")
-                except OSError as e:
-                    print(f"⚠️ 还原软链失败：{e}")
-        try:
-            os.remove(LOCK_FLAG)
-        except OSError:
-            pass
+        errors = []
+        for restore in (lambda: _restore_settings_env(cfg), _restore_ide_wrappers, _restore_cli_wrappers):
+            try:
+                restore()
+            except (OSError, ValueError) as exc:
+                errors.append(str(exc))
+        if errors:
+            raise ValueError("守护已停止，部分恢复操作需要重试：" + "；".join(errors))
+        for path in (LOCK_FLAG, os.path.join(GUARD_DIR, "status.json"), CHECK_CACHE_PATH):
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
         print("守护进程已停止")
         return 0
 
     # on
-    if not cfg.get("bound_node") or not port_open(cfg["listen_host"], cfg["listen_port"]):
+    if not cfg.get("bound_node") or not all(_bridge_running(cfg)[:2]):
         print("请先通过接入向导绑定节点并启动专属通道", file=sys.stderr)
         return 1
     _ensure_installed_engine(force=True)
@@ -1287,67 +2223,53 @@ def cmd_guard(cfg, action, daemon_dir=None):
         print("找不到 daemon 源码目录", file=sys.stderr)
         return 2
     dest = os.path.join(GUARD_DIR, "daemon")
-    os.makedirs(GUARD_DIR, mode=0o700, exist_ok=True)
-    if os.path.abspath(src) != os.path.abspath(dest):
-        if os.path.isdir(dest):
-            shutil.rmtree(dest)
-        shutil.copytree(src, dest)
-    # 铺沙盒
-    for name, srcname in (("claude_code_ide.sb", "claude_paranoid.sb"),
-                          ("claude_desktop.sb", "../../claude_desktop.sb"),
-                          ("claude_updater.sb", "../../claude_updater.sb")):
-        tgt = os.path.join(GUARD_DIR, name)
-        cand = os.path.join(dest, "profiles", os.path.basename(srcname))
-        if os.path.exists(cand):
-            shutil.copy2(cand, tgt)
-            os.chmod(tgt, 0o600)
-    if not os.path.exists(os.path.join(GUARD_DIR, "claude_code_ide.sb")):
-        shutil.copy2(os.path.join(PROFILE_DIR, "claude_paranoid.sb"),
-                     os.path.join(GUARD_DIR, "claude_code_ide.sb"))
-    shutil.copy2(os.path.join(dest, "claude_cli_sandbox.sh"),
-                 os.path.join(GUARD_DIR, "claude_cli_sandbox.sh"))
-    os.chmod(os.path.join(GUARD_DIR, "claude_cli_sandbox.sh"), 0o700)
-    # 记录 claude 原始路径
-    os.makedirs(os.path.join(GUARD_DIR, "originals"), mode=0o700, exist_ok=True)
-    rec = os.path.join(GUARD_DIR, "originals", "claude")
-    if not os.path.exists(rec):
-        link = "/opt/homebrew/bin/claude"
-        if os.path.lexists(link):
-            with open(rec, "w", encoding="utf-8") as f:
-                f.write(os.path.realpath(link))
-            os.chmod(rec, 0o600)
-    # LaunchAgent
-    plist = f"""<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>Label</key><string>{GUARD_LABEL}</string>
-  <key>ProgramArguments</key><array>
-    <string>/usr/bin/python3</string>
-    <string>{os.path.join(dest, 'claude_ip_guard.py')}</string>
-  </array>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-  <key>StandardOutPath</key><string>{os.path.join(GUARD_DIR, 'guard.out.log')}</string>
-  <key>StandardErrorPath</key><string>{os.path.join(GUARD_DIR, 'guard.err.log')}</string>
-  <key>ProcessType</key><string>Background</string>
-</dict></plist>
-"""
+    _ensure_private_dir(GUARD_DIR)
+    _install_runtime(src, dest, _DAEMON_FILES)
+    for source, name in ((os.path.join(PROFILE_DIR, "claude_paranoid.sb"), "claude_code_ide.sb"),
+                         (os.path.join(dest, "profiles/claude_desktop.sb"), "claude_desktop.sb"),
+                         (os.path.join(dest, "profiles/claude_updater.sb"), "claude_updater.sb"),
+                         (os.path.join(dest, "claude_cli_sandbox.sh"), "claude_cli_sandbox.sh")):
+        target = os.path.join(GUARD_DIR, name)
+        if name.endswith(".sb"):
+            _write_private_text(target, project_permissions.guard_profile_text(source))
+        else:
+            with open(source, "rb") as stream:
+                _write_private_bytes(target, stream.read(), 0o700)
+    project_permissions.install_for_guard(cfg=cfg)
+    # LaunchAgent（使用 plistlib 序列化，避免 XML 拼接注入，并启用 -B 与探测到的 Python 3）
+    plist_bytes = plistlib.dumps({
+        "Label": GUARD_LABEL,
+        "ProgramArguments": [_find_python3(), "-I", "-B", "-S", os.path.join(dest, "claude_ip_guard.py")],
+        "RunAtLoad": True,
+        "Umask": 0o077,
+        "KeepAlive": True,
+        "StandardOutPath": os.path.join(GUARD_DIR, "guard.out.log"),
+        "StandardErrorPath": os.path.join(GUARD_DIR, "guard.err.log"),
+        "ProcessType": "Background",
+    })
+    upgrading_legacy = os.path.isfile(GUARD_PLIST) and not os.path.isfile(os.path.join(GUARD_DIR, "originals/settings.json"))
     os.makedirs(os.path.dirname(GUARD_PLIST), exist_ok=True)
-    with open(GUARD_PLIST, "w", encoding="utf-8") as f:
-        f.write(plist)
-    subprocess.run(["launchctl", "bootout", f"gui/{uid}/{GUARD_LABEL}"],
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    _write_private_bytes(GUARD_PLIST, plist_bytes, mode=0o600)
+    _bootout(GUARD_LABEL)
+    if upgrading_legacy:
+        _restore_settings_env(cfg)
+        _restore_ide_wrappers()
+    _write_private_text(LOCK_FLAG, "守护正在启动，等待出口核验")
     r = subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", GUARD_PLIST],
                        capture_output=True, text=True)
-    if r.returncode != 0 and r.stderr.strip():
-        print(f"⚠️ {r.stderr.strip()}")
-    time.sleep(1.5)
-    print("守护进程已启动（接管 claude 命令 + 通道锁死）")
-    return cmd_guard(cfg, "status")
+    if r.returncode != 0:
+        print(f"守护启动失败：{r.stderr.strip()}", file=sys.stderr)
+        return 1
+    for _ in range(20):
+        if _launchd_pid(GUARD_LABEL):
+            return cmd_guard(cfg, "status")
+        time.sleep(.1)
+    print("守护尚未运行，请检查守护日志", file=sys.stderr)
+    return 1
 
 
 
-# ── Claude 域名路由审计（来源：ip.net.coffee/claude/site.html，28 个域名）──────────
+# ── Claude 域名路由审计 ────────────────────────────────────────────────────
 # 期望值: core/cdn/verify → Claude 组；telemetry → REJECT
 CLAUDE_DOMAINS = [
     # 核心
@@ -1366,6 +2288,7 @@ CLAUDE_DOMAINS = [
     # 监控 / 遥测（应被 REJECT）
     ("sentry.io", "Telemetry"), ("statsigapi.net", "Telemetry"),
     ("datadoghq.com", "Telemetry"), ("browser-intake-us5-datadoghq.com", "Telemetry"),
+    ("http-intake.logs.us5.datadoghq.com", "Telemetry"),
     ("cdn.usefathom.com", "Telemetry"), ("www.googletagmanager.com", "Telemetry"),
 ]
 AUDIT_PORT = 443
@@ -1413,9 +2336,9 @@ def _rules_list(cfg):
     return d.get("rules") or []
 
 
-def _audit_https_route(host, rules):
-    """Find a provable target for HTTPS, preserving higher-priority possible matches."""
-    host = host.lower()
+def _audit_route(host, dst_port, rules):
+    """Find a provable target for host:dst_port, preserving higher-priority possible matches."""
+    host = host.lower().rstrip(".")
     possible = {}
     for rule in rules:
         if (rule.get("extra") or {}).get("disabled"):
@@ -1432,7 +2355,7 @@ def _audit_https_route(host, rules):
         elif kind == "domainkeyword":
             matches = bool(value) and value in host
         elif kind == "dstport" and value.isascii() and value.isdecimal():
-            matches = int(value) == AUDIT_PORT
+            matches = int(value) == int(dst_port)
         elif kind == "match":
             matches = True
         else:
@@ -1450,6 +2373,11 @@ def _audit_https_route(host, rules):
     if possible:
         return None, f"依赖运行时匹配：{'、'.join(possible.values())}"
     return None, "无可确认的匹配规则"
+
+
+def _audit_https_route(host, rules):
+    """Find a provable target for HTTPS, preserving higher-priority possible matches."""
+    return _audit_route(host, AUDIT_PORT, rules)
 
 
 def audit_routes(cfg, with_hits=True):
@@ -1480,12 +2408,7 @@ def audit_routes(cfg, with_hits=True):
 
 
 def routes_watch_running():
-    try:
-        pid = int(open(ROUTE_WATCH_PID, encoding="utf-8").read().strip())
-        os.kill(pid, 0)
-        return pid
-    except Exception:
-        return 0
+    return _owned_process(ROUTE_WATCH_PID, "routes --watch")
 
 
 def cmd_routes(cfg, as_json=False, watch=False, stop=False, start=False, reset=False):
@@ -1517,12 +2440,12 @@ def cmd_routes(cfg, as_json=False, watch=False, stop=False, start=False, reset=F
             print(f"规则计数已在运行（pid {wpid}）")
             return 0
         script = _ensure_installed_engine()
-        os.makedirs(STATE_DIR, exist_ok=True)
-        logf = open(LOG_PATH, "a")
-        subprocess.Popen(
-            [sys.executable, script, "routes", "--watch"],
-            stdout=logf, stderr=logf, stdin=subprocess.DEVNULL, start_new_session=True,
-        )
+        _ensure_private_dir(STATE_DIR)
+        with _open_private_append(LOG_PATH) as logf:
+            subprocess.Popen(
+                [_find_python3(), "-I", "-B", "-S", script, "routes", "--watch"],
+                stdout=logf, stderr=logf, stdin=subprocess.DEVNULL, start_new_session=True,
+            )
         for _ in range(20):
             time.sleep(0.05)
             wpid = routes_watch_running()
@@ -1681,10 +2604,9 @@ def _watch_routes(cfg):
     if hasattr(signal, "SIGUSR1"):
         signal.signal(signal.SIGUSR1, _on_reset)
 
-    os.makedirs(STATE_DIR, exist_ok=True)
+    _ensure_private_dir(STATE_DIR)
     try:
-        with open(ROUTE_WATCH_PID, "w") as f:
-            f.write(str(os.getpid()))
+        _write_private_text(ROUTE_WATCH_PID, str(os.getpid()), mode=0o600)
     except OSError:
         pass
     log(f"routes watch 已启动（pid {os.getpid()}，继承 {sum(counts.values())} 次历史计数）")
@@ -1768,83 +2690,75 @@ def _watch_routes(cfg):
 
 def _flush_counts(counts, rule_counts=None, history=None):
     try:
-        os.makedirs(STATE_DIR, exist_ok=True)
-        tmp = ROUTE_HITS + ".tmp"
         payload = {
             "updated_at": int(time.time()),
             "counts": counts,
             "rules": rule_counts or {},
             "history": history if history is not None else _normalize_history([]),
         }
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False)
-        os.replace(tmp, ROUTE_HITS)
+        write_json(ROUTE_HITS, payload, mode=0o600)
     except OSError:
         pass
 
 
 def cmd_repair(cfg):
-    """修复被 Claude 专属通道.app 改坏的 claude 命令与 settings.json。"""
+    """修复被旧版守护改坏的 claude 命令、IDE 包装器与 settings.json（不终止自身 GUI 应用）。"""
     uid = os.getuid()
     done = []
-    # 1) 停守护
+    # 1) 停旧版第三方守护（禁止 pkill 当前 GUI 应用，不使用 shell=True）
     for args in (["bootout", f"gui/{uid}/app.claudechannel.ip-guard"],
                  ["disable", f"gui/{uid}/app.claudechannel.ip-guard"]):
         subprocess.run(["launchctl"] + args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    subprocess.run(["osascript", "-e", 'tell application id "app.claudechannel.suite" to quit'],
+    subprocess.run(["/usr/bin/osascript", "-e", 'tell application id "app.claudechannel.suite" to quit'],
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    subprocess.run("pkill -f 'claude-ip-guard/claude_ip_guard.py'", shell=True,
+    subprocess.run(["/usr/bin/pkill", "-u", str(uid), "-f", "claude-ip-guard/claude_ip_guard.py"],
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    subprocess.run("pkill -f 'Claude 专属通道.app/Contents/MacOS/ClaudeChannel'", shell=True,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    done.append("已停 app 守护")
+    done.append("已停止旧版守护进程")
 
-    # 2) 恢复 /opt/homebrew/bin/claude 指向 npm 包原生二进制
-    real = os.path.join(HOME, ".local/share/claude/versions")
-    target = "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe"
-    link = "/opt/homebrew/bin/claude"
-    if os.path.exists(target):
-        if os.path.realpath(link) != os.path.realpath(target):
-            try:
-                if os.path.lexists(link):
-                    os.remove(link)
-                os.symlink("../lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe", link)
-                done.append(f"已恢复 {link}")
-            except OSError as e:
-                done.append(f"⚠️ 恢复 {link} 失败：{e}")
-        else:
-            done.append(f"{link} 本来就正常")
+    # 2) 恢复所有位置的 claude 命令（支持 Homebrew / Intel / ~/.local/bin / native installer）
+    restored_links = _restore_cli_wrappers()
+    if restored_links:
+        done.extend(f"已恢复：{item}" for item in restored_links)
     else:
-        done.append(f"⚠️ 没找到 npm 版 claude：{target}")
+        real_claude = _resolve_real_claude_bin()
+        if real_claude:
+            done.append(f"claude 命令正常（{real_claude}）")
+        else:
+            done.append("⚠️ 未发现被接管的包装器，请检查 claude 是否已安装")
 
-    # 3) 清掉注入的代理环境（会指向不存在的 10808）
-    sp = os.path.join(HOME, ".claude/settings.json")
-    try:
-        if os.path.exists(sp):
-            txt = open(sp, encoding="utf-8").read()
-            before = txt
-            lines = [l for l in txt.split("\n")
-                     if not (l.strip().startswith('"HTTP_PROXY"') or
-                             l.strip().startswith('"HTTPS_PROXY"'))]
-            txt = "\n".join(lines)
-            if txt != before:
-                json.loads(txt)
-                open(sp, "w", encoding="utf-8").write(txt)
-                done.append("已清掉 settings.json 里的 10808 代理注入")
-            else:
-                done.append("settings.json 没有残留注入")
-    except Exception as e:
-        done.append(f"⚠️ settings.json 处理失败：{e}")
+    # 3) 清理 IDE claudeProcessWrapper 注入
+    restored_ides = _restore_ide_wrappers()
+    if restored_ides:
+        done.append(f"已清理 {len(restored_ides)} 个 IDE 包装器配置")
+
+    # 4) 按 JSON 安全清理 settings.json 注入的代理与遥测项
+    removed_env = _restore_settings_env(cfg)
+    if removed_env:
+        done.append(f"已清理 settings.json 中的 {removed_env} 个代理注入项")
+    else:
+        done.append("settings.json 没有残留注入")
 
     for d in done:
         print("·", d)
     print("\n验证：", end="")
+    search_path = ":".join([
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        os.path.expanduser("~/.local/bin"),
+        os.environ.get("PATH", ""),
+    ])
+    claude_bin = shutil.which("claude", path=search_path) or _resolve_real_claude_bin()
+    if not claude_bin:
+        print("未在常见路径找到 claude 命令，请检查安装位置")
+        return 1
     try:
-        v = subprocess.run(["claude", "--version"], capture_output=True, text=True, timeout=20)
-        print((v.stdout or v.stderr).strip().splitlines()[0])
+        v = subprocess.run([claude_bin, "--version"], capture_output=True, text=True, timeout=20)
+        out = (v.stdout or v.stderr).strip().splitlines()
+        print(out[0] if out else f"{claude_bin} (rc={v.returncode})")
+        return 0 if v.returncode == 0 else 1
     except Exception as e:
-        print(f"claude 仍然跑不起来（{e}）—— 手动检查 {link}")
-    return 0
+        print(f"claude 仍然跑不起来（{e}）—— 手动检查 {claude_bin}")
+    return 1
 
 
 PLIST_LABEL = "app.alma.claude-channel"
@@ -1854,35 +2768,35 @@ PLIST_PATH = os.path.join(HOME, "Library/LaunchAgents", PLIST_LABEL + ".plist")
 def cmd_autostart(cfg, on):
     uid = os.getuid()
     if not on:
-        subprocess.run(["launchctl", "bootout", f"gui/{uid}/{PLIST_LABEL}"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _bootout(PLIST_LABEL)
         if os.path.exists(PLIST_PATH):
             os.remove(PLIST_PATH)
             print("已取消开机自启")
         else:
             print("本来就没设自启")
-        return 0
+        return cmd_down(cfg)
 
     os.makedirs(os.path.dirname(PLIST_PATH), exist_ok=True)
     script = _ensure_installed_engine(force=True)
-    os.makedirs(STATE_DIR, exist_ok=True)
-    launch_env = {key: os.environ[key] for key in ("CLAUDE_CHANNEL_CONFIG", "CLAUDE_CHANNEL_STATE")
-                  if key in os.environ}
-    with open(PLIST_PATH, "wb") as f:
-        plistlib.dump({
-            "Label": PLIST_LABEL,
-            "ProgramArguments": ["/usr/bin/python3", script, "_serve"],
-            "RunAtLoad": True, "KeepAlive": True, "ProcessType": "Background",
-            "StandardOutPath": os.path.join(STATE_DIR, "launchd.out.log"),
-            "StandardErrorPath": os.path.join(STATE_DIR, "launchd.err.log"),
-            "EnvironmentVariables": launch_env,
-        }, f)
+    _ensure_private_dir(STATE_DIR)
+    # Do NOT persist caller's CLAUDE_CHANNEL_* env vars into LaunchAgent plist.
+    plist_bytes = plistlib.dumps({
+        "Label": PLIST_LABEL,
+        "ProgramArguments": [_find_python3(), "-I", "-B", "-S", script, "_serve"],
+        "Umask": 0o077,
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "ProcessType": "Background",
+        "StandardOutPath": os.path.join(STATE_DIR, "launchd.out.log"),
+        "StandardErrorPath": os.path.join(STATE_DIR, "launchd.err.log"),
+    })
+    _write_private_bytes(PLIST_PATH, plist_bytes, mode=0o600)
     # 先关掉手动起的那个，避免抢端口
-    cmd_down(cfg)
-    subprocess.run(["launchctl", "bootout", f"gui/{uid}/{PLIST_LABEL}"],
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if cmd_down(cfg):
+        return 1
+    _bootout(PLIST_LABEL)
     for _ in range(20):
-        if not port_open(cfg["listen_host"], cfg["listen_port"]):
+        if not port_open(cfg["listen_host"], listen_port(cfg)):
             break
         time.sleep(.1)
     else:
@@ -1894,7 +2808,7 @@ def cmd_autostart(cfg, on):
         print(f"启动专属通道失败：{r.stderr.strip()}")
         return 1
     for _ in range(40):
-        if port_open(cfg["listen_host"], cfg["listen_port"]):
+        if all(_bridge_running(cfg)[:3]):
             print("专属通道已启动")
             return 0
         time.sleep(.1)
@@ -1963,6 +2877,19 @@ def discover_setup(cfg, secret):
     def get(path):
         return mihomo.request(cfg, "GET", path, timeout=2, secret=secret)
 
+    channel_port = listen_port(cfg)
+    if cfg.get("controller_transport") == "http":
+        endpoint = cfg.get("controller_endpoint", "")
+        if endpoint:
+            try:
+                cport = urlsplit(endpoint if "://" in endpoint else "http://" + endpoint).port
+            except ValueError:
+                cport = None
+            if cport and (cport == channel_port or _sandbox_allows_port(cport)):
+                raise ValueError(
+                    f"HTTP 控制器端口 {cport} 与专属通道或沙盒默认放行的本地开发端口冲突，请在代理客户端更换控制器端口"
+                )
+
     version = get("/version")
     if not version.get("meta") or not version.get("version"):
         raise ValueError("控制器未报告 Mihomo 核心版本")
@@ -1970,8 +2897,12 @@ def discover_setup(cfg, secret):
     port = settings.get("mixed-port")
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("请在代理客户端启用本机混合代理端口（Mixed Port）")
-    if port == cfg["listen_port"]:
+    if port == channel_port:
         raise ValueError("混合端口与专属通道端口冲突，请在代理客户端更换混合端口")
+    if _sandbox_allows_port(port):
+        raise ValueError(
+            f"混合端口 {port} 已被当前沙盒规则放行，请收紧沙盒端口规则或为代理选择未放行的端口"
+        )
     if settings.get("mode", "").lower() != "rule":
         raise ValueError("请在代理客户端切换到规则模式")
     proxies = get("/proxies").get("proxies", {})
@@ -1987,6 +2918,20 @@ def discover_setup(cfg, secret):
     if not groups:
         raise ValueError("未找到可手动选择实际节点的策略组，请在代理客户端创建专用策略组")
     return {"version": version["version"], "port": port, "endpoint": cfg["controller_endpoint"], "groups": groups}
+
+
+def _legacy_guard_retired():
+    pid = _launchd_pid(GUARD_LABEL)
+    if not pid:
+        # A registered old KeepAlive job can restart even between processes.
+        return not os.path.exists(GUARD_PLIST) and subprocess.run(
+            ["/bin/launchctl", "print", f"gui/{os.getuid()}/{GUARD_LABEL}"],
+            capture_output=True, timeout=2).returncode == 113
+    try:
+        status = _json_object(os.path.join(GUARD_DIR, "status.json"))
+        return status.get("pid") == pid and status.get("credential_store_version") == 2
+    except (ValueError, OSError):
+        return False
 
 
 def cmd_setup(cfg, action):
@@ -2008,8 +2953,24 @@ def cmd_setup(cfg, action):
 
             transport = field("transport", "party")
             endpoint = mihomo.normalize_endpoint(transport, field("endpoint"))
-            secret = (field("secret") or None) if transport == "http" else None
+            if transport == "http":
+                if "secret" in payload and payload["secret"] is not None:
+                    # Preserve explicit "" so saving deletes a previously stored secret.
+                    secret = field("secret")
+                elif payload.get("clear_secret") is True:
+                    secret = ""
+                else:
+                    secret = None
+            else:
+                secret = None
             candidate = {**cfg, "controller_transport": transport, "controller_endpoint": endpoint}
+            if "tz" in payload and payload["tz"] is not None:
+                tz_val = field("tz")
+                if not is_valid_tz(tz_val):
+                    raise ValueError("时区配置无效，请选择有效的 IANA 时区")
+                candidate["tz"] = tz_val
+            else:
+                candidate["tz"] = validate_tz(candidate.get("tz"))
             result.update(discover_setup(candidate, secret))
             if action == "discover":
                 result["ok"] = True
@@ -2027,14 +2988,17 @@ def cmd_setup(cfg, action):
                 if not checked["ok"]:
                     raise ValueError("；".join(checked["reasons"]))
                 if action == "save":
-                    if secret is not None:
-                        mihomo.save_secret(endpoint, secret)
-                    write_json(CFG_PATH, candidate)
+                    if secret is None:
+                        save_cfg(candidate, strict_tz=True)
+                    else:
+                        mihomo.save_secret(endpoint, secret, publish=lambda: save_cfg(candidate, strict_tz=True))
+                    result["configured"] = True
                     with redirect_stdout(io.StringIO()) as output:
                         exit_code = cmd_autostart(candidate, True)
                     if exit_code:
-                        raise ValueError(output.getvalue().strip())
-                    result["configured"] = True
+                        raise ValueError("配置已保存，但启动通道失败：" + output.getvalue().strip())
+                    if transport == "http" and _legacy_guard_retired():
+                        mihomo.retire_legacy_secret(endpoint)
                 result["ok"] = True
     except json.JSONDecodeError:
         result["error"] = "接入参数无法解析"
@@ -2044,13 +3008,38 @@ def cmd_setup(cfg, action):
     return 0 if result["ok"] else 1
 
 
+def _strip_leading_dashdash(argv):
+    items = list(argv or [])
+    if items and items[0] == "--":
+        return items[1:]
+    return items
+
+
 def main():
     ap = argparse.ArgumentParser(prog="channel.py", description="Claude 专属通道（mihomo 版）")
     sub = ap.add_subparsers(dest="cmd")
     sub.add_parser("setup").add_argument("action", choices=["current", "discover", "verify", "save"])
+    sub.add_parser("timezone").add_argument("zone")
+    grants = sub.add_parser("permissions", help="管理项目的 CLI / IDE 沙盒权限")
+    grant_actions = grants.add_subparsers(dest="action", required=True)
+    grant_actions.add_parser("list")
+    grant_actions.add_parser("get").add_argument("--project", required=True)
+    grant_set = grant_actions.add_parser("set")
+    grant_set.add_argument("--project", required=True)
+    grant_set.add_argument("--git-read", action="store_true")
+    grant_set.add_argument("--ego", action="store_true")
+    grant_set.add_argument("--keychain-write", action="store_true")
+    grant_set.add_argument("--ports", default="")
+    diagnostics = sub.add_parser("doctor", help="检查通道及项目沙盒权限")
+    diagnostics.add_argument("--project", default=os.getcwd())
+    diagnostics.add_argument("--json", action="store_true")
+    evidence = sub.add_parser("evidence", help="查看客户端连接记录、运行组件和项目的实际沙盒规则")
+    evidence.add_argument("--project", help="检查指定项目；默认使用已存在的 ~/ClaudeWorkspace")
+    evidence.add_argument("--profile", choices=("paranoid", "strict", "daily", "off"), default="paranoid")
+    evidence.add_argument("--json", action="store_true")
     for name in ("status", "verify", "up", "down", "repair", "conf", "run", "autostart",
-                 "sandbox", "sandbox-test", "checks", "nodes", "switch", "bind", "guard",
-                 "routes", "_serve"):
+                 "open-desktop", "sandbox", "sandbox-test", "checks", "nodes", "switch",
+                 "bind", "guard", "routes", "_serve"):
         p = sub.add_parser(name)
         if name in ("status", "verify", "checks", "nodes", "routes"):
             p.add_argument("--json", action="store_true")
@@ -2066,6 +3055,8 @@ def main():
         if name == "bind":
             p.add_argument("node")
             p.add_argument("--switch", action="store_true")
+            p.add_argument("--claude-only", action="store_true", help="允许仅在 Claude 网页和 API 通过时改绑，要求新版桥")
+            p.add_argument("--json", action="store_true")
         if name == "guard":
             p.add_argument("action", choices=["on", "off", "status"])
             p.add_argument("--daemon", default=None, help="守护进程源码目录")
@@ -2076,13 +3067,47 @@ def main():
         if name == "autostart":
             p.add_argument("state", choices=["on", "off"])
         if name == "sandbox":
-            p.add_argument("--profile", choices=["daily", "strict", "paranoid"], default="strict")
+            p.add_argument("--profile", choices=["daily", "strict", "paranoid"], default="paranoid")
             p.add_argument("--no-verify", action="store_true")
             p.add_argument("argv", nargs=argparse.REMAINDER)
         if name == "sandbox-test":
-            p.add_argument("profile", nargs="?", choices=["daily", "strict", "paranoid"], default="strict")
+            p.add_argument("profile", nargs="?", choices=["daily", "strict", "paranoid"], default="paranoid")
     a = ap.parse_args()
     cfg = load_cfg()
+    if a.cmd == "timezone":
+        try:
+            current = {**DEFAULTS, **_read_config_file(), "tz": a.zone}
+            save_cfg(current, strict_tz=True)
+        except (OSError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        return 0
+    if a.cmd in ("permissions", "doctor", "evidence"):
+        try:
+            if a.cmd == "permissions":
+                report = project_permissions.command(a, cfg)
+            else:
+                import doctor
+                if a.cmd == "evidence":
+                    report = doctor.evidence_report(sys.modules[__name__], cfg, a.project, profile=a.profile)
+                else:
+                    report = doctor.report(sys.modules[__name__], cfg, project_permissions.project_path(a.project))
+        except (OSError, ValueError) as exc:
+            report = {"ok": False, "error": str(exc)}
+        if a.cmd == "permissions" or a.json:
+            print(json.dumps(report, ensure_ascii=False))
+        elif report.get("error"):
+            print(report["error"], file=sys.stderr)
+        elif a.cmd == "evidence":
+            for section, heading in (("clients", "客户端连接"), ("components", "组件版本"), ("policy", "CLI / IDE 目录权限")):
+                print(heading)
+                for item in report[section]:
+                    print(f"  [{item['state']}] {item['title']} · {item['detail']}")
+        else:
+            print(f"项目诊断 · {report['project']} · {report['profile']}")
+            for item in (*report["policy"], *report["items"]):
+                print(f"[{item['state']}] {item['title']} · {item['detail']}")
+        return 0 if report["ok"] else 1
     if a.cmd == "setup":
         return cmd_setup(cfg, a.action)
 
@@ -2101,10 +3126,12 @@ def main():
         return cmd_repair(cfg)
     if a.cmd == "autostart":
         return cmd_autostart(cfg, a.state == "on")
+    if a.cmd == "open-desktop":
+        return cmd_open_desktop(cfg)
     if a.cmd == "sandbox":
-        argv = [x for x in (a.argv or []) if x != "--"]
+        argv = _strip_leading_dashdash(a.argv)
         if not argv:
-            print("用法: channel.py sandbox [--profile daily|strict] -- <命令>", file=sys.stderr)
+            print("用法: channel.py sandbox [--profile daily|strict|paranoid] -- <命令>", file=sys.stderr)
             return 2
         return cmd_sandbox(cfg, a.profile, argv, a.no_verify)
     if a.cmd == "sandbox-test":
@@ -2116,7 +3143,7 @@ def main():
     if a.cmd == "switch":
         return cmd_switch(cfg, a.node)
     if a.cmd == "bind":
-        return cmd_bind(cfg, a.node, do_switch=getattr(a, "switch", False))
+        return cmd_bind(cfg, a.node, do_switch=a.switch, claude_only=a.claude_only, as_json=a.json)
     if a.cmd == "guard":
         return cmd_guard(cfg, a.action, getattr(a, "daemon", None))
     if a.cmd == "routes":
@@ -2126,14 +3153,25 @@ def main():
     if a.cmd == "conf":
         return cmd_conf(cfg)
     if a.cmd == "run":
-        argv = [x for x in (a.argv or []) if x != "--"]
+        argv = _strip_leading_dashdash(a.argv)
         if not argv:
             print("用法: channel.py run -- <命令>", file=sys.stderr)
             return 2
         return cmd_run(cfg, argv)
-    # status / verify
+    if a.cmd == "verify":
+        result = verify(cfg, all_hosts=True)
+        result["egress_ip"] = mask(result.pop("ip", ""))
+        if a.json:
+            print(json.dumps(result, ensure_ascii=False))
+        else:
+            print("出口核验通过" if result["ok"] else "；".join(result["reasons"]))
+        return 0 if result["ok"] else 1
     return cmd_status(cfg, as_json=getattr(a, "json", False))
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        print(f"操作失败：{exc}", file=sys.stderr)
+        sys.exit(1)

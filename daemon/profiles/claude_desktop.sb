@@ -1,116 +1,74 @@
 (version 1)
+;; The desktop client needs Electron's normal OS services. Scope its home directory
+;; and outbound transport explicitly. The native launchers supply both parameters.
 (allow default)
+(define (home-path suffix) (string-append (param "HOME_DIR") suffix))
+(define bridge (string-append "localhost:" (or (param "PROXY_PORT") "10808")))
+(define app-id "com.anthropic.claudefordesktop")
+(define (bundle-data dir) (home-path (string-append "/Library/" dir "/" app-id)))
 
-;; 1. Block AppleEvents, cross-process inspection, hardware UUID (ioreg/system_profiler), and local VPN/interface CLI probes
-(deny appleevent-send)
+(deny network-outbound)
+(allow network-outbound (remote tcp bridge)
+  (literal "/private/var/run/mDNSResponder") (literal "/private/var/run/syslog"))
+(deny appleevent-send nvram*)
 (deny process-info* (target others))
-(deny process-exec
-  (literal "/usr/sbin/ioreg")
-  (literal "/usr/sbin/system_profiler")
-  (literal "/usr/sbin/scutil")
-  (literal "/sbin/ifconfig")
-  (literal "/usr/sbin/networksetup")
-  (literal "/usr/sbin/ipconfig")
-  (literal "/usr/sbin/netstat")
-  (literal "/usr/sbin/arp")
-  (literal "/usr/sbin/ndp")
-  (literal "/sbin/route")
-  (literal "/usr/sbin/systemsetup"))
-
-;; 1b. Block C-level IOKit, NVRAM & sysctl unique hardware identifiers (UUID / Serial / MLB / MAC / ECID)
-(deny nvram*)
-(deny iokit-get-properties
-  (iokit-property "IOPlatformUUID")
-  (iokit-property "IOPlatformSerialNumber")
-  (iokit-property "serial-number")
-  (iokit-property "board-id")
-  (iokit-property "MLB")
-  (iokit-property "ROM")
-  (iokit-property "IOMACAddress")
-  (iokit-property "UniqueChipID"))
-(deny sysctl-read
-  (sysctl-name "kern.uuid")
-  (sysctl-name "kern.bootuuid")
-  (sysctl-name "hw.serialno"))
-
-;; 2. Block physical geolocation & Wi-Fi BSSID scanning at XNU Mach IPC layer
 (deny mach-lookup
-  (global-name-prefix "com.apple.locationd")
-  (global-name-prefix "com.apple.CoreLocation")
-  (global-name-prefix "com.apple.airportd")
-  (global-name-prefix "com.apple.wifi"))
-
-;; 3. Isolate CFPreferences / NSUserDefaults strictly to Claude's own US-English domain
-;;    (Hides global zh-Hans-CN locale, 2dust.v2rayN, ClashX, WeChat, QQ preference domains)
+  (global-name "com.apple.coreservices.launchservicesd") (global-name "com.apple.lsd.modifydb")
+  (global-name-prefix "com.apple.locationd") (global-name-prefix "com.apple.CoreLocation")
+  (global-name-prefix "com.apple.airportd") (global-name-prefix "com.apple.wifi"))
+(deny iokit-get-properties
+  (iokit-property "IOPlatformUUID") (iokit-property "IOPlatformSerialNumber")
+  (iokit-property "board-id") (iokit-property "serial-number") (iokit-property "ROM")
+  (iokit-property "MLB") (iokit-property "IOMACAddress") (iokit-property "UniqueChipID"))
+(deny sysctl-read (sysctl-name "hw.serialno") (sysctl-name "kern.uuid") (sysctl-name "kern.bootuuid"))
+(deny process-exec
+  (literal "/sbin/route") (literal "/sbin/ifconfig") (literal "/usr/sbin/ioreg")
+  (literal "/usr/sbin/networksetup") (literal "/usr/sbin/system_profiler") (literal "/usr/sbin/scutil")
+  (literal "/usr/sbin/arp") (literal "/usr/sbin/ipconfig") (literal "/usr/sbin/netstat")
+  (literal "/usr/sbin/ndp") (literal "/usr/sbin/systemsetup"))
 (deny user-preference-read user-preference-write)
-(allow user-preference-read user-preference-write
-  (preference-domain "com.anthropic.claudefordesktop")
-  (preference-domain "com.anthropic.claudefordesktop.ShipIt"))
+(allow user-preference-read user-preference-write (preference-domain app-id)
+  (preference-domain (string-append app-id ".ShipIt")))
+(allow user-preference-read
+  (preference-domain "com.apple.security")
+  (preference-domain "com.apple.security-common"))
 
-;; 4. Whitelist ONLY localhost:10808 (dedicated v2rayN residential tunnel) + standard local dev ports.
-;;    Kernel-blocks ALL direct external IPs AND ALL third-party proxy ports (Clash 7890, Surge 6152, SSR 1080, etc.)!
-(deny network-outbound (remote ip "*:*"))
-(allow network-outbound
-  (remote tcp "localhost:10808")
-  (remote udp "localhost:10808")
-  (remote tcp "localhost:3000")
-  (remote tcp "localhost:3001")
-  (remote tcp "localhost:4000")
-  (remote tcp "localhost:5173")
-  (remote tcp "localhost:5174")
-  (remote tcp "localhost:8000")
-  (remote tcp "localhost:8080"))
-
-;; 5. Hide all installed /Applications (WeChat, QQ, v2rayN, Clash, etc.) — allow ONLY Claude.app, Chrome binary & Xcode dev tools
-(deny file-read* file-write* (subpath "/Applications"))
-(allow file-read-metadata (literal "/Applications"))
-(allow file-read*
-  (subpath "/Applications/Claude.app")
-  (subpath "/Applications/Google Chrome.app")
-  (subpath "/Applications/Xcode.app"))
-
-;; 6. Hide system-wide network/proxy/Wi-Fi configuration & system-wide app support
-(deny file-read*
-  (subpath "/Library/Preferences/SystemConfiguration")
-  (subpath "/Library/Application Support"))
-
-;; 7. Strict ZERO-TRUST whitelist on (param "HOME_DIR"): deny EVERYTHING in $HOME by default!
-(deny file-read* file-write* (subpath "(param "HOME_DIR")"))
-(allow file-read-metadata
-  (literal "/Users")
-  (literal "(param "HOME_DIR")")
-  (literal "(param "HOME_DIR")/.local")
-  (literal "(param "HOME_DIR")/.local/bin")
-  (literal "(param "HOME_DIR")/.local/share")
-  (literal "(param "HOME_DIR")/.local/share/claude-ip-guard")
-  (literal "(param "HOME_DIR")/.local/state")
-  (literal "(param "HOME_DIR")/Library")
-  (literal "(param "HOME_DIR")/Library/Application Support")
-  (literal "(param "HOME_DIR")/Library/Caches")
-  (literal "(param "HOME_DIR")/Library/Logs")
-  (literal "(param "HOME_DIR")/Library/Preferences")
-  (literal "(param "HOME_DIR")/Library/Keychains")
-  (literal "(param "HOME_DIR")/Library/HTTPStorages")
-  (literal "(param "HOME_DIR")/Library/WebKit")
-  (literal "(param "HOME_DIR")/Library/Saved Application State"))
-(allow file-read*
-  (subpath "(param "HOME_DIR")/.local/bin")
-  (subpath "(param "HOME_DIR")/.local/share/claude")
-  (literal "(param "HOME_DIR")/.local/share/claude-ip-guard/claude_cli_sandbox.sh")
-  (subpath "(param "HOME_DIR")/.local/share/uv")
-  (subpath "(param "HOME_DIR")/Library/Keychains")
-  (subpath "(param "HOME_DIR")/Library/Application Support/Claude-3p"))
+(deny file-read* file-write* (subpath "/Applications") (subpath (param "HOME_DIR")))
+(deny file-read* (subpath "/Library/Application Support") (subpath "/Library/Preferences/SystemConfiguration"))
+(allow file-read-metadata (literal "/Applications") (literal "/Users") (literal (param "HOME_DIR"))
+  (literal (home-path "/Library")) (literal (home-path "/Library/Caches"))
+  (literal (home-path "/Library/Application Support")) (literal (home-path "/Library/Preferences"))
+  (literal (home-path "/Library/Logs")) (literal (home-path "/Library/WebKit"))
+  (literal (home-path "/Library/HTTPStorages")) (literal (home-path "/Library/Saved Application State"))
+  (literal (home-path "/.local")) (literal (home-path "/.local/bin"))
+  (literal (home-path "/.local/share")) (literal (home-path "/.local/state"))
+  (literal (home-path "/.local/share/claude-channel")) (literal (home-path "/.local/share/claude-channel/originals")))
+(allow file-read* (subpath "/Applications/Claude.app") (subpath "/Applications/Google Chrome.app")
+  (subpath "/Applications/Xcode.app") (subpath (home-path "/Library/Keychains"))
+  (subpath (home-path "/Library/Application Support/Claude-3p")) (subpath (home-path "/.local/share/uv"))
+  (literal (home-path "/.local/bin/claude")) (subpath (home-path "/.local/share/claude"))
+  (literal (home-path "/.local/share/claude-channel/claude_cli_sandbox.sh"))
+  (literal (home-path "/.local/share/claude-channel/channel_config.json"))
+  (literal (home-path "/.local/share/claude-channel/status.json"))
+  (literal (home-path "/.local/share/claude-channel/lock.flag"))
+  (literal (home-path "/.local/share/claude-channel/originals/claude")))
+(if (param "EXT_BIN_PATH") (allow file-read* (literal (param "EXT_BIN_PATH"))))
 (allow file-read* file-write*
-  (subpath "(param "HOME_DIR")/ClaudeWorkspace")
-  (subpath "(param "HOME_DIR")/.claude")
-  (regex #"^__USER_HOME_REGEX__/\.claude\.json(\..+)?$")
-  (subpath "(param "HOME_DIR")/.local/state/claude")
-  (subpath "(param "HOME_DIR")/Library/Application Support/Claude")
-  (subpath "(param "HOME_DIR")/Library/Logs/Claude")
-  (subpath "(param "HOME_DIR")/Library/Caches/ms-playwright")
-  (subpath "(param "HOME_DIR")/Library/Caches/com.anthropic.claudefordesktop")
-  (subpath "(param "HOME_DIR")/Library/Caches/com.anthropic.claudefordesktop.ShipIt")
-  (subpath "(param "HOME_DIR")/Library/HTTPStorages/com.anthropic.claudefordesktop")
-  (subpath "(param "HOME_DIR")/Library/WebKit/com.anthropic.claudefordesktop")
-  (subpath "(param "HOME_DIR")/Library/Saved Application State/com.anthropic.claudefordesktop.savedState")
-  (literal "(param "HOME_DIR")/Library/Preferences/com.anthropic.claudefordesktop.plist"))
+  (subpath (home-path "/Library/Application Support/Claude")) (subpath (home-path "/Library/Logs/Claude"))
+  (subpath (home-path "/Library/Caches/ms-playwright")) (subpath (bundle-data "Caches"))
+  (subpath (string-append (bundle-data "Caches") ".ShipIt")) (subpath (bundle-data "WebKit"))
+  (subpath (bundle-data "HTTPStorages")) (literal (string-append (bundle-data "Preferences") ".plist"))
+  (subpath (string-append (bundle-data "Saved Application State") ".savedState"))
+  (subpath (home-path "/ClaudeWorkspace")) (subpath (home-path "/Documents"))
+  (subpath (home-path "/Downloads")) (subpath (home-path "/.claude/projects"))
+  (literal (home-path "/.claude.json")) (subpath (home-path "/.local/state/claude")))
+(deny file-read* file-write*
+  (subpath (home-path "/.config/alma/claude-channel"))
+  (subpath (home-path "/Library/Keychains")))
+(allow file-read-metadata file-write* (literal (home-path "/Library/Keychains")))
+(allow file-read* file-write*
+  (literal (home-path "/Library/Keychains/login.keychain-db"))
+  (require-all
+    (subpath (home-path "/Library/Keychains"))
+    (regex #"/Library/Keychains/([.]fl[0-9A-Fa-f]+|lck~login[.]keychain-db|login[.]keychain-db([.][-A-Za-z0-9_]+)?)$")))
+(deny file-write* (subpath (home-path "/.local/share/claude-channel")))

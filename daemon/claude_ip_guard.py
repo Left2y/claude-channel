@@ -1,325 +1,359 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
+"""Guard the dedicated bridge and Claude entry points. --once runs one decision.
+
+CLAUDE_GUARD_DRYRUN=1 performs read-only checks and prints the decision. HTTP
+controllers requiring a stored credential remain locked during a dry run.
 """
-Claude 专属通道 · 守护进程（mihomo 版）
-=====================================
-
-这是原版 `claude_ip_guard.py`（1421 行 / 34 个函数）的 **1:1 移植**：
-
-  · `_upstream_guard.py` 是原版文件的逐字节拷贝，34 个函数一个字没改；
-  · 本文件只做「接缝替换」：把 6 个 v2rayN / Xray 数据源换成 mihomo，
-    再补 4 个原版有、mihomo 没有的运行时钩子（锁死、路由模板检查等）。
-
-原版状态机（enforce_policy）原封不动：
-
-    allowed_ip = 绑定的唯一放行住宅身份
-    proxy_host = 当前节点身份
-    is_residential = allowed_ip and proxy_up and proxy_host == allowed_ip
-    ├─ True  → 解锁（xray rmrules）→ 进态写 status.json → 三个 enforce
-    └─ False → 杀会话 → 锁死（xray addrules）→ 进态写 status.json
-
-mihomo 侧的等价物：
-    v2rayN sqlite ProfileItem.Address  → config.json 的 `bound_node`
-    xray outbound proxy address        → mihomo `GET /proxies/<group>` 的 `now`
-    xray API 10899 增删规则            → 写/删 `lock.flag`（10808 桥逐连接检查）
-
-用法:
-    python3 claude_ip_guard.py              # 常驻
-    python3 claude_ip_guard.py --once       # 跑一轮打印结果就退出（调试）
-    CLAUDE_GUARD_DRYRUN=1 python3 ...       # 只判定不杀进程（测试用）
-"""
-
-import importlib.util
+import ctypes
 import json
 import os
+import signal
 import subprocess
 import sys
+from functools import lru_cache
 import time
+from pathlib import Path
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-_ENGINE_CANDIDATES = [
-    os.path.abspath(os.path.join(HERE, "..")),
-    os.path.abspath(os.path.join(HERE, "..", "engine")),
-    os.path.expanduser("~/.local/share/claude-channel/engine"),
-    os.path.expanduser("~/.config/alma/skills/claude-channel"),
-]
-for _cand in reversed(_ENGINE_CANDIDATES):
-    if os.path.isfile(os.path.join(_cand, "channel.py")) and _cand not in sys.path:
-        sys.path.insert(0, _cand)
-import channel as core  # noqa: E402  mihomo 引擎（核验 / 组状态 / 状态文件）
+HERE = Path(__file__).resolve().parent
+for engine in (HERE.parent / 'engine', HERE.parent):
+    if (engine / 'channel.py').is_file():
+        sys.path.insert(0, str(engine))
+        break
+else:
+    raise SystemExit('找不到随包通道引擎')
 
-# ── 目录（原版用 ~/.local/share/claude-ip-guard，这里与 channel.py 合并）──────
-GUARD_DIR = core.GUARD_DIR
-CFG_PATH = core.CFG_PATH
-ORIGINALS_DIR = os.path.join(GUARD_DIR, "originals")
-LOCK_FLAG = os.path.join(GUARD_DIR, "lock.flag")
-DRY_RUN = os.environ.get("CLAUDE_GUARD_DRYRUN") == "1"
+import channel as core
+import project_permissions
+import runtime_evidence
 
-
-def _load_upstream():
-    path = os.path.join(HERE, "_upstream_guard.py")
-    spec = importlib.util.spec_from_file_location("upstream_guard", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-up = _load_upstream()
+HOME = Path.home().resolve()
+GUARD_DIR = Path(core.STATE_DIR)
+LOCK_FLAG = GUARD_DIR / 'lock.flag'
+STATUS_PATH = GUARD_DIR / 'status.json'
+CHANNEL_CFG_PATH = GUARD_DIR / 'channel_config.json'
+IDE_PROFILE = GUARD_DIR / 'claude_code_ide.sb'
+DESKTOP_PROFILE = GUARD_DIR / 'claude_desktop.sb'
+WRAPPER = GUARD_DIR / 'claude_cli_sandbox.sh'
+DESKTOP_BIN = '/Applications/Claude.app/Contents/MacOS/Claude'
+DRY_RUN = os.environ.get('CLAUDE_GUARD_DRYRUN') == '1'
+IDE_TARGETS = (('.vscode', 'Code'), ('.cursor', 'Cursor'), ('.windsurf', 'Windsurf'), ('.trae', 'Trae'))
+STARTUP_IDENTITY = {}
 
 
-# ── 1. 路径接缝 ────────────────────────────────────────────────────────────
-def _patch_paths():
-    up.GUARD_DIR = GUARD_DIR
-    up.CHANNEL_CFG_PATH = os.path.join(GUARD_DIR, "channel_config.json")
-    up.LOCKED_RULES_PATH = os.path.join(GUARD_DIR, "locked_rules.json")
-    up.SEATBELT_PROFILE_PATH = os.path.join(GUARD_DIR, "claude_desktop.sb")
-    up.IDE_SEATBELT_PATH = os.path.join(GUARD_DIR, "claude_code_ide.sb")
-    up.CLI_SANDBOX_WRAPPER = os.path.join(GUARD_DIR, "claude_cli_sandbox.sh")
-    up.UPDATER_SEATBELT_PATH = os.path.join(GUARD_DIR, "claude_updater.sb")
-    up.STATUS_PATH = os.path.join(GUARD_DIR, "status.json")
-    up.LOG_PATH = os.path.join(GUARD_DIR, "guard.log")
-    up.ALLOWED_IP_CACHE = os.path.join(GUARD_DIR, "allowed_ip.txt")
-    up.BOOT_PID_PATH = os.path.join(GUARD_DIR, "boot_xray.pid")
-    up.BOOT_META_PATH = os.path.join(GUARD_DIR, "boot_xray_meta.json")
-    up.CODING_WORKSPACE_DIR = os.path.expanduser("~/ClaudeWorkspace")
-    # 原版靠 10899（Xray API）判断「控制面在不在」，并在 api_up 时才增删规则。
-    # mihomo 没有 10899，控制面就是我们的 10808 桥 —— 指过去，锁/解锁才会真正落盘。
-    up.XRAY_API_PORT = 10808
+def log(message):
+    if DRY_RUN:
+        return
+    try:
+        with core._open_private_append(GUARD_DIR / 'guard.log') as stream:
+            if os.fstat(stream.fileno()).st_size > 1024 * 1024:
+                stream.truncate(0)
+            print(time.strftime('[%Y-%m-%d %H:%M:%S]'), message, file=stream)
+    except OSError:
+        print(message, file=sys.stderr)
 
 
-# ── 2. Shared connection settings ─────────────────────────────────────────────
 def read_cfg():
-    return core.load_cfg()
+    cfg = dict(core.DEFAULTS)
+    cfg.update(core._read_config_file())
+    cfg['listen_host'] = core._validate_loopback_host(cfg['listen_host'])
+    cfg['upstream_host'] = core._validate_loopback_host(cfg['upstream_host'])
+    for key, minimum in (('listen_port', 1024), ('upstream_port', 1)):
+        value = str(cfg[key])
+        if not value.isascii() or not value.isdecimal() or value.startswith('0') or len(value) > 5 or not minimum <= int(value) <= 65535:
+            raise ValueError(f'无效的通道端口：{key}')
+        cfg[key] = int(value)
+    if type(cfg['verify_interval']) is not int or cfg['verify_interval'] <= 0:
+        raise ValueError('出口核验间隔无效')
+    cfg['tz'] = core.validate_tz(cfg.get('tz'))
+    return cfg
+
+
+def refresh_profiles(cfg):
+    for src, target in ((Path(core.PROFILE_DIR) / 'claude_paranoid.sb', IDE_PROFILE),
+                        (HERE / 'profiles/claude_desktop.sb', DESKTOP_PROFILE),
+                        (HERE / 'profiles/claude_updater.sb', GUARD_DIR / 'claude_updater.sb')):
+        core._write_private_text(target, project_permissions.guard_profile_text(src))
+    project_permissions.install_for_guard(cfg=cfg)
+    if not WRAPPER.is_file() or not os.access(WRAPPER, os.X_OK):
+        raise ValueError('守护包装器未正确安装')
 
 
 def sync_wrapper_config(cfg):
-    """包装器内嵌的 python 要读 channel_config.json（target_timezone）。"""
+    # Only the guard needs the controller configuration and credentials. The
+    # wrapper reads this non-secret snapshot even inside the paranoid profile.
+    data = {'target_timezone': cfg['tz'], 'listen_host': cfg['listen_host'], 'listen_port': cfg['listen_port'],
+            'guard_python': str(Path(sys.executable).resolve(strict=True)),
+            'reserved_ports': ','.join(map(str, sorted(project_permissions._reserved_ports(cfg))))}
+    core.write_json(CHANNEL_CFG_PATH, data, mode=0o600)
+
+
+def write_status(unlocked, node):
+    core.write_json(STATUS_PATH, {'unlocked': unlocked, 'masked_outbound': core.mask(node) if node else '',
+                                  'updated_at': int(time.time()), 'pid': os.getpid(),
+                                  'credential_store_version': 2, 'runtime': STARTUP_IDENTITY}, mode=0o600)
+
+
+def lock(reason, node=''):
+    # Either record independently blocks new wrappers if its peer cannot be written.
     try:
-        obj = {
-            "residential_index_id": cfg.get("bound_node", ""),
-            "bound_ip": cfg.get("bound_ip", ""),
-            "target_timezone": cfg.get("tz", "America/New_York"),
-        }
-        path = os.path.join(GUARD_DIR, "channel_config.json")
-        os.makedirs(GUARD_DIR, exist_ok=True)
-        with open(path + ".tmp", "w", encoding="utf-8") as f:
-            json.dump(obj, f, ensure_ascii=False)
-        os.replace(path + ".tmp", path)
-    except Exception as e:
-        up.log(f"WARN: sync channel_config.json failed: {e}")
+        core._write_private_text(LOCK_FLAG, reason or '通道已锁定')
+    finally:
+        write_status(False, node)
 
 
-# ── 3. 六个数据源接缝 ──────────────────────────────────────────────────────
-def get_allowed_residential_ip():
-    return str(read_cfg().get("bound_node") or "")
+@lru_cache(maxsize=1)
+def _proc_path_fn():
+    proc = ctypes.CDLL('/usr/lib/libproc.dylib').proc_pidpath
+    proc.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+    return proc
 
 
-def get_active_proxy_outbound_host():
-    """原版：读 xray config.json 里 outbound proxy 的 address。这里：mihomo 组当前节点。"""
-    try:
-        return core.selected_node(read_cfg())
-    except Exception as e:
-        up.log(f"WARN: 读 mihomo 组状态失败: {e}")
-        return ""
+def _proc_path(pid):
+    buf = ctypes.create_string_buffer(4096)
+    proc = _proc_path_fn()
+    return os.fsdecode(buf.value) if proc(pid, buf, len(buf)) > 0 else ''
 
 
-def is_v2rayn_running():
-    """Mihomo is managed externally. Its configured controller must respond."""
-    try:
-        core.api_get(core.load_cfg(), "/version")
-        return True
-    except Exception:
-        return False
+def _confined(pid):
+    check = ctypes.CDLL('/usr/lib/libSystem.B.dylib').sandbox_check
+    check.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int)
+    # The application's live policy must protect the guard status, independently
+    # of the executable's argv or whether sandbox-exec survived as a parent.
+    status = ctypes.c_char_p(os.fsencode(STATUS_PATH))
+    config = ctypes.c_char_p(os.fsencode(core.CFG_PATH))
+    return (check(pid, None, 0) == 1 and check(pid, b'file-read-data', 1, status) == 0 and
+            check(pid, b'file-write-data', 1, status) == 1 and check(pid, b'file-read-data', 1, config) == 1)
 
 
-def xray_has_lockout_rule():
-    return os.path.exists(LOCK_FLAG)
-
-
-def xray_unlock_claude():
-    try:
-        if os.path.exists(LOCK_FLAG):
-            os.remove(LOCK_FLAG)
-        return True
-    except OSError as e:
-        up.log(f"WARN: 解除锁死失败: {e}")
-        return False
-
-
-def xray_lock_claude():
-    try:
-        os.makedirs(GUARD_DIR, exist_ok=True)
-        with open(LOCK_FLAG, "w", encoding="utf-8") as f:
-            f.write(f"当前不是绑定的住宅节点（{up.mask_ip(get_active_proxy_outbound_host())}）")
-        return True
-    except OSError as e:
-        up.log(f"WARN: 写入 lock.flag 失败: {e}")
-        return False
-
-
-# ── 4. 删除 / 空实现（原版有、mihomo 无）────────────────────────────────────
-def _noop(*_a, **_k):
-    return None
-
-
-def _never():
-    return False
-
-
-def _probe_claude_trace(allowed_ip, timeout_sec=6):
-    """原版：curl 10808 打 claude.ai/cdn-cgi/trace 并要求 ip == allowed_ip。
-    这里身份是节点名，IP 会轮换，所以交给引擎做「节点 + loc=US」双重核验。"""
-    try:
-        return bool(core.verify(core.load_cfg()).get("ok"))
-    except Exception:
-        return False
-
-
-def _mask(ip_str):
-    """上游 mask_ip 假定输入是 IPv4；节点名会带点，直接原样返回。"""
-    if not ip_str:
-        return "<none>"
-    if ":" in ip_str or any(ch not in "0123456789." for ch in ip_str):
-        return ip_str if len(ip_str) <= 28 else ip_str[:25] + "…"
-    return up.__dict__["_MASK_ORIG"](ip_str)
-
-
-# ── 5. 会话处置：保留原版逻辑，测试时只判定不动手 ───────────────────────────
-def _wrap_terminate():
-    orig = up.terminate_claude_sessions
-
-    def wrapped(reason):
-        if DRY_RUN:
-            up.log(f"[DRYRUN] 本应终止 Claude 会话（{reason}），已跳过")
-            return 0
-        return orig(reason)
-
-    up.terminate_claude_sessions = wrapped
-
-
-def _remember_original_claude():
-    """把接管前的 claude 真实路径记下来，包装器靠它找二进制。"""
-    try:
-        os.makedirs(ORIGINALS_DIR, mode=0o700, exist_ok=True)
-        record = os.path.join(ORIGINALS_DIR, "claude")
-        if os.path.exists(record) and os.path.getsize(record) > 0:
-            return
-        wrapper_real = os.path.realpath(up.CLI_SANDBOX_WRAPPER)
-        for link in ("/opt/homebrew/bin/claude", os.path.expanduser("~/.local/bin/claude"),
-                     "/usr/local/bin/claude"):
-            if not os.path.lexists(link):
+def _known_cli_paths():
+    paths = set()
+    record = GUARD_DIR / 'originals' / 'claude'
+    if record.is_file():
+        value = record.read_text(encoding='utf-8').strip()
+        if os.path.isabs(value):
+            paths.add(os.path.realpath(value))
+    links = GUARD_DIR / 'originals' / 'links.json'
+    if links.is_file():
+        for link, record in json.loads(links.read_text(encoding='utf-8')).items():
+            if link not in core._CLI_WRAPPER_LOCATIONS:
                 continue
-            real = os.path.realpath(link)
-            if real == wrapper_real:
+            if isinstance(record, str):  # Pre-journal absolute target.
+                target = record
+            elif isinstance(record, dict) and isinstance(record.get('symlink'), str):
+                target = os.path.join(os.path.dirname(link), record['symlink'])
+            elif isinstance(record, dict) and isinstance(record.get('file'), str):
+                name = record['file']
+                if name != os.path.basename(name) or not name.startswith('cli-'):
+                    continue
+                target = links.parent / name
+            else:
                 continue
-            if os.path.isfile(real) and os.access(real, os.X_OK):
-                with open(record, "w", encoding="utf-8") as f:
-                    f.write(real)
-                os.chmod(record, 0o600)
-                up.log(f"ORIGINAL: 记录 claude 真实路径 {real}")
-                return
-    except OSError as e:
-        up.log(f"WARN: 记录 claude 原始路径失败: {e}")
+            paths.add(os.path.realpath(target))
+    return paths
 
 
-def _wrap_ide_guard():
-    orig = up.enforce_claude_code_ide_guard
-
-    def wrapped(check_naked_procs=True):
-        _remember_original_claude()
-        return orig(check_naked_procs=check_naked_procs)
-
-    up.enforce_claude_code_ide_guard = wrapped
-
-
-def _wrap_shipit():
-    orig = up.apply_sandboxed_shipit_update
-
-    def wrapped():
-        if not os.path.exists(up.CLAUDE_APP_BUNDLE):
-            return None
-        return orig()
-
-    up.apply_sandboxed_shipit_update = wrapped
-
-
-def apply_seams():
-    _patch_paths()
-    up._MASK_ORIG = up.mask_ip
-
-    up.get_allowed_residential_ip = get_allowed_residential_ip
-    up.get_active_proxy_outbound_host = get_active_proxy_outbound_host
-    up.is_v2rayn_running = is_v2rayn_running
-    up.xray_has_lockout_rule = xray_has_lockout_rule
-    up.xray_unlock_claude = xray_unlock_claude
-    up.xray_lock_claude = xray_lock_claude
-    up.bootstrap_xray_if_needed = _noop
-    up.check_boot_xray_handoff = _never
-    up.ensure_v2rayn_routing_template = _noop
-    up.auto_heal_residential_protocol = _noop
-    up._probe_claude_trace = _probe_claude_trace
-    up.mask_ip = _mask
-    _wrap_terminate()
-    _wrap_ide_guard()
-    _wrap_shipit()
-    return up
+def _process_role(path, args, cli_paths):
+    if not path:
+        return ''
+    if path == DESKTOP_BIN:
+        return 'desktop'
+    if path.startswith('/Applications/Claude.app/Contents/'):
+        return 'desktop-helper'
+    if (path.startswith('/Applications/Google Chrome.app/Contents/') and
+            f'--user-data-dir={GUARD_DIR}/claude-web-profile' in args):
+        return 'web'
+    if (path in cli_paths or path.startswith(str(HOME / '.local/share/claude/versions') + '/') or
+            any(path.startswith(root + '/lib/node_modules/@anthropic-ai/claude-code/') for root in ('/opt/homebrew', '/usr/local'))):
+        return 'cli'
+    for directory, _ in IDE_TARGETS:
+        if (path.startswith(str(HOME / directory / 'extensions') + '/anthropic.claude-code-') and
+                os.path.basename(path) in ('claude', 'claude.exe')):
+            return 'ide'
+    return ''
 
 
-# ── 6. 主循环（原版是 kqueue 监听 v2rayN 文件；这里盯配置文件，1.5s 兜底轮询）──
-def _watch_targets():
-    return [CFG_PATH]
+def user_sessions():
+    uid = os.getuid()
+    result = subprocess.run(['/bin/ps', '-u', str(uid), '-o', 'uid=,pid=,args='], check=True,
+                            capture_output=True, text=True, errors='replace', timeout=4)
+    cli_paths = _known_cli_paths()
+    sessions = []
+    for line in result.stdout.splitlines():
+        fields = line.strip().split(None, 2)
+        if len(fields) != 3 or fields[0] != str(uid) or not fields[1].isdigit():
+            continue
+        pid = int(fields[1])
+        path = _proc_path(pid)
+        role = _process_role(path, fields[2], cli_paths)
+        if role and pid != os.getpid():
+            sessions.append((pid, path, role))
+    return sessions
 
 
-def _mtimes():
-    out = []
-    for p in _watch_targets():
-        try:
-            st = os.stat(p)
-            out.append((st.st_mtime_ns, st.st_size))
-        except OSError:
-            out.append(None)
-    return out
+def stop_sessions(sessions):
+    if not sessions:
+        return
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for pid, path, _ in sessions:
+            if _proc_path(pid) == path:
+                try:
+                    os.kill(pid, sig)
+                except ProcessLookupError:
+                    pass
+        if sig == signal.SIGTERM:
+            time.sleep(0.25)
+
+
+def enforce_wrappers(cfg):
+    for link in core._CLI_WRAPPER_LOCATIONS:
+        if os.path.lexists(link):
+            core.take_over_cli(link, str(WRAPPER))
+    _, _, http, socks = core._proxy_env_urls(cfg)
+    bypass = 'localhost,127.0.0.1,::1'
+    env = {'HTTP_PROXY': http, 'HTTPS_PROXY': http, 'ALL_PROXY': socks, 'NO_PROXY': bypass}
+    env.update({key.lower(): value for key, value in env.items()})
+    env.update(DISABLE_TELEMETRY='1', DISABLE_ERROR_REPORTING='1', DISABLE_AUTOUPDATER='1', DO_NOT_TRACK='1',
+               CLAUDE_CODE_ATTRIBUTION_HEADER='0', CLAUDE_CODE_DISABLE_TERMINAL_TITLE='1')
+    core.apply_guard_settings(str(HOME / '.claude/settings.json'), env, env=True)
+    for directory, app in IDE_TARGETS:
+        extensions = HOME / directory / 'extensions'
+        if extensions.is_dir() and any(extensions.glob('anthropic.claude-code-*')):
+            settings = HOME / f'Library/Application Support/{app}/User/settings.json'
+            core.apply_guard_settings(str(settings), {'claudeCode.claudeProcessWrapper': str(WRAPPER)})
+
+
+def enforce_sessions(cfg, state):
+    sessions = user_sessions()
+    naked = [row for row in sessions if row[2] in ('cli', 'ide', 'desktop') and not _confined(row[0])]
+    desktop = any(row[2] == 'desktop' for row in naked)
+    stop_sessions(naked)
+    if not desktop or time.monotonic() - state.last_desktop < 5:
+        return
+    workspace = HOME / 'ClaudeWorkspace'
+    if workspace.is_symlink():
+        raise ValueError('隔离工作区不能为符号链接')
+    workspace.mkdir(mode=0o700, exist_ok=True)
+    _, _, http, socks = core._proxy_env_urls(cfg)
+    env = dict(os.environ, TZ=cfg['tz'], LANG='en_US.UTF-8', LC_ALL='en_US.UTF-8', CLAUDE_XNU_SANDBOXED='1')
+    for key, value in {'HTTP_PROXY': http, 'HTTPS_PROXY': http, 'ALL_PROXY': socks, 'NO_PROXY': 'localhost,127.0.0.1,::1'}.items():
+        env[key] = env[key.lower()] = value
+    flags = ['-D', f'HOME_DIR={HOME}']
+    for key, value in core._desktop_profile_params(cfg).items():
+        flags.extend(['-D', f'{key}={value}'])
+    subprocess.Popen(['/usr/bin/sandbox-exec', *flags,
+                      '-f', str(DESKTOP_PROFILE), '--', DESKTOP_BIN, f'--proxy-server={http}',
+                      '--proxy-bypass-list=<-loopback>', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
+                      '--webrtc-ip-handling-policy=disable_non_proxied_udp', '--lang=en-US'],
+                     env=env, cwd=workspace, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+    state.last_desktop = time.monotonic()
+
+
+class PolicyState:
+    def __init__(self):
+        self.config = None
+        self.last_verify = None
+        self.last_enforce = None
+        self.last_heartbeat = None
+        self.last_desktop = float('-inf')
+        self.last_result = None
+
+
+def check_route(cfg, state):
+    bound = cfg.get('bound_node')
+    if not isinstance(bound, str) or not bound.strip():
+        raise ValueError('未绑定住宅节点')
+    listening, owned, _, _ = core._bridge_running(cfg)
+    if not listening or not owned:
+        raise ValueError('配置的监听端口未由专属通道占用')
+    options = {'secret': ''} if DRY_RUN else {}
+    # selected_node checks the controller's rule mode, selector, bound node
+    # type and currently selected node on every iteration.
+    if core.selected_node(cfg, **options) != bound:
+        raise ValueError('当前节点与绑定节点不匹配')
+    now = time.monotonic()
+    if state.last_verify is None or now - state.last_verify >= cfg['verify_interval']:
+        result = core.verify(cfg, **options)
+        if result.get('ok') is not True or result.get('node') != bound or not result.get('ip'):
+            raise ValueError('真实出口核验未通过')
+        state.last_verify = now
+    return bound
+
+
+def enforce_policy(state):
+    node = ''
+    try:
+        cfg = read_cfg()
+        if cfg != state.config:
+            state.last_verify = state.last_enforce = state.last_heartbeat = None
+            if not DRY_RUN:
+                lock('正在应用通道配置')
+                if state.config is None:
+                    refresh_profiles(cfg)
+                else:
+                    project_permissions.install_for_guard(cfg=cfg)
+                sync_wrapper_config(cfg)
+            state.config = cfg
+        now = time.monotonic()
+        if not DRY_RUN and (state.last_enforce is None or now - state.last_enforce >= 8):
+            enforce_wrappers(cfg)
+            state.last_enforce = now
+        node = check_route(cfg, state)
+        if not DRY_RUN:
+            enforce_sessions(cfg, state)
+            if state.last_heartbeat is None or now - state.last_heartbeat >= 5 or not STATUS_PATH.exists():
+                write_status(True, node)
+                state.last_heartbeat = now
+            LOCK_FLAG.unlink(missing_ok=True)
+        result = (True, node, '')
+    except Exception as error:
+        reason = str(error) or type(error).__name__
+        state.last_verify = state.last_heartbeat = None
+        if not DRY_RUN:
+            try:
+                lock(reason)
+            finally:
+                try:
+                    stop_sessions(user_sessions())
+                except Exception as stop_error:
+                    log(f'停止会话失败：{stop_error}')
+        result = (False, '', reason)
+    if result != state.last_result:
+        log('通道已解锁' if result[0] else f'通道已锁定：{result[2]}')
+        state.last_result = result
+    return result
 
 
 def main():
-    mod = apply_seams()
-    os.makedirs(GUARD_DIR, mode=0o700, exist_ok=True)
-    os.makedirs(ORIGINALS_DIR, mode=0o700, exist_ok=True)
-
-    once = "--once" in sys.argv
-    mod.log(f"=== claude-ip-guard daemon starting (mihomo, dry_run={DRY_RUN}) ===")
-    sync_wrapper_config(read_cfg())
-
+    global STARTUP_IDENTITY
+    once = '--once' in sys.argv
     running = True
 
-    def handle_sig(signum, _frame):
+    def stop(*_):
         nonlocal running
-        mod.log(f"Received signal {signum}, exiting daemon loop.")
         running = False
 
-    import signal
-    signal.signal(signal.SIGTERM, handle_sig)
-    signal.signal(signal.SIGINT, handle_sig)
-
-    last_state = mod.enforce_policy(None)
-    node, host = mod.get_allowed_residential_ip(), mod.get_active_proxy_outbound_host()
-    print(f"bound = {node or '<空>'}")
-    print(f"active = {host or '<空>'}")
-    print(f"state = {'RESIDENTIAL' if last_state[0] else 'LOCKED'}")
-    print(f"lock.flag = {'存在' if os.path.exists(LOCK_FLAG) else '不存在'}")
-    if once:
-        return 0
-
-    marks = _mtimes()
-    while running:
-        time.sleep(1.5)
-        now = _mtimes()
-        if now != marks:
-            marks = now
-            sync_wrapper_config(read_cfg())
-        last_state = mod.enforce_policy(last_state)
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
+    state = PolicyState()
+    if not DRY_RUN:
+        STARTUP_IDENTITY = runtime_evidence.startup_identity(core, HERE)
+        core._ensure_private_dir(GUARD_DIR)
+        lock('守护正在启动')
+    try:
+        while running:
+            unlocked, _, reason = enforce_policy(state)
+            if once:
+                print('state = ' + ('RESIDENTIAL' if unlocked else 'LOCKED'))
+                if reason:
+                    print('reason = ' + reason)
+                break
+            time.sleep(1.5)
+    finally:
+        if not DRY_RUN and not once:
+            lock('守护已停止')
     return 0
 
 
-if __name__ == "__main__":
-    sys.exit(main() or 0)
+if __name__ == '__main__':
+    sys.exit(main())

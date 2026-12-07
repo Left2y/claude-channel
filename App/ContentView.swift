@@ -14,8 +14,16 @@ struct ContentView: View {
     }
 
     private var tzShort: String {
-        let tz = store.status?.tz ?? "America/New_York"
+        guard let tz = store.status?.validatedTimezone else { return "无效时区" }
         return tz.replacingOccurrences(of: "America/", with: "")
+    }
+
+    private var channelStateText: String {
+        guard let status = store.status else { return "通道状态未知" }
+        if status.locked == true { return "通道已锁定" }
+        if status.channel == "port-open" { return "端口归属未确认" }
+        if status.channelRunning != true { return "通道未启动" }
+        return status.ok == true ? "绑定出口已核验" : "出口核验未通过"
     }
 
     var body: some View {
@@ -27,6 +35,11 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     pageHeader
                     Divider().opacity(0.4).padding(.horizontal, 22).padding(.vertical, 10)
+                    if store.pythonMissing {
+                        pythonMissingBanner
+                            .padding(.horizontal, 22)
+                            .padding(.bottom, 10)
+                    }
                     detailContent
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 }
@@ -39,6 +52,34 @@ struct ContentView: View {
         .sheet(isPresented: $showingSetup) {
             SetupWizardView(store: store)
         }
+    }
+
+    private var pythonMissingBanner: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Image(systemName: "exclamationmark.octagon.fill")
+                .foregroundColor(Brand.red)
+                .font(.system(size: 18))
+            VStack(alignment: .leading, spacing: 3) {
+                Text("未检测到可用的 Python 3 运行时")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(Brand.red)
+                Text(ChannelStore.pythonMissingMessage)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            Link("下载 Python", destination: URL(string: "https://www.python.org/downloads/macos/")!)
+            Button("重新检测") {
+                store.recheckPython()
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(Brand.accent)
+            .controlSize(.small)
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 11).fill(Brand.red.opacity(0.08)))
+        .overlay(RoundedRectangle(cornerRadius: 11).stroke(Brand.red.opacity(0.3)))
     }
 
     // MARK: - 侧栏
@@ -128,14 +169,14 @@ struct ContentView: View {
     }
 
     private var lockCard: some View {
-        let ok = store.status?.ok == true
         let chUp = store.status?.channelRunning == true
+        let ok = store.status?.ok == true && chUp
         let guardUp = store.status?.guardRunning == true
 
         return VStack(alignment: .leading, spacing: 6.5) {
             HStack(spacing: 6) {
                 PulseDot(color: ok ? Brand.green : Brand.red, active: ok, size: 6.5)
-                Text(ok ? "住宅出口正常" : "防漏锁死保护中")
+                Text(channelStateText)
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundColor(ok ? Brand.green : Brand.red)
             }
@@ -152,14 +193,14 @@ struct ContentView: View {
             .help("点击复制当前出口 IP")
 
             Button {
-                let cmd = "export HTTP_PROXY=http://127.0.0.1:10808 HTTPS_PROXY=http://127.0.0.1:10808 ALL_PROXY=socks5h://127.0.0.1:10808"
-                store.copyToPasteboard(cmd, toastTitle: "已复制终端代理环境变量")
+                store.copyTerminalProxy()
             } label: {
-                infoRow("监听", chUp ? "10808 在线" : "10808 未启",
+                infoRow("监听", chUp ? (store.status?.loopbackEndpoint ?? "未知") : "通道未启",
                         valueColor: chUp ? Brand.green : .secondary)
             }
             .buttonStyle(.plain)
-            .help("点击复制 10808 环境变量命令")
+            .disabled(store.status?.canLaunch != true || store.isRunning("copy_proxy"))
+            .help("点击复制本机通道代理环境变量")
 
             infoRow("时区", (store.status?.loc.flatMap { $0.isEmpty ? nil : $0 + " / " } ?? "") + tzShort)
             infoRow("守护", guardUp ? "常驻接管中" : "未开启",
@@ -200,7 +241,7 @@ struct ContentView: View {
     // MARK: - 统一顶栏与详情切换
 
     private var pageHeader: some View {
-        let ok = store.status?.ok == true
+        let ok = store.status?.ok == true && store.status?.channelRunning == true
         return HStack(alignment: .center) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(store.selectedTab.title)
@@ -216,7 +257,7 @@ struct ContentView: View {
                 HStack(spacing: 6) {
                     Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
                         .font(.system(size: 11))
-                    Text(ok ? "住宅节点 · 已解锁" : "非住宅节点 · 已阻断")
+                    Text(channelStateText)
                         .font(.system(size: 11.5, weight: .medium))
                 }
                 .padding(.horizontal, 10)
@@ -239,6 +280,7 @@ struct ContentView: View {
         case .wipe: DataWipeView(store: store)
         case .rocket: ShadowrocketView(store: store)
         case .security: SecurityCheckView(store: store)
+        case .projectPermissions: ProjectPermissionsView()
         case .routes: RoutesDashboardView(store: store)
         case .usage: UsageLogsView(store: store)
         }

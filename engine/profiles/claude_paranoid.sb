@@ -1,15 +1,19 @@
 ;
-; claude_paranoid.sb —— 原版 `claude_code_ide.sb` 的一比一移植
+; claude_paranoid.sb —— 零信任 XNU Seatbelt 沙盒规则
 ;
-; 来源: /Applications/Claude 专属通道.app/Contents/Resources/Payload/claude_code_ide.sb.tmpl
-; 改动只有两处（都在下面标了 [FIX]），其余条款、顺序、粒度保持一致。
+; 仅开放白名单下的用户项目与工具链文件，外网严格经专属通道端口，
+; 禁止访问 /tmp 等目录下的本地 Unix 套接字、LaunchServices 逃逸与钥匙串读取。
 ;
-; 代价：只认 ~/ClaudeWorkspace + 当前工程目录，$HOME 其余全封、/Applications 只留三个、
-;      外网只能走 10808 和若干 dev 端口、没有内网。想日常干活用 daily / strict。
+; 关于钥匙串、Git Worktree 与 Orca 兼容：
+;   1. 默认开放登录钥匙串（login.keychain-db 及其事务锁/临时文件）与 com.apple.SecurityServer，
+;      供 Claude Code / IDE 直接完成 OAuth 登录与续期；~/Library/Keychains 目录枚举与其他钥匙串文件仍受阻断。
+;   2. 启动包装器在宿主侧完成双向指针校验后，通过 GIT_COMMON_DIR 自动放行 Git linked worktree 共享元数据读写。
+;   3. 兼容 Orca 托管的 CLAUDE_CONFIG_ROOT，并开放 ~/Documents 与 ~/Downloads 日常工作目录；
+;      ~/.config/alma/claude-channel（含 .controller_secret 与 config.json）、守护目录及 ~/.claude/settings.json 写入始终拒绝。
 ;
 ; 用法:
 ;   sandbox-exec -D HOME_DIR=… -D PROJECT_DIR=… -D PROJECT_P1=… -D PROJECT_P2=… -D PROJECT_P3=… \
-;                -D EXT_BIN_DIR=… -D IDE_PORT=10808 -f claude_paranoid.sb -- claude
+;                -D EXT_BIN_DIR=… -D EXT_P1=… -D EXT_P2=… -D EXT_P3=… -f claude_paranoid.sb -- claude
 ;
 (version 1)
 (allow default)
@@ -46,52 +50,41 @@
   (sysctl-name "kern.bootuuid")
   (sysctl-name "hw.serialno"))
 
-;; 2. 物理定位与 Wi-Fi BSSID 扫描，在 Mach IPC 层拦
+;; 2. 阻断物理定位、Wi-Fi BSSID 扫描与 LaunchServices 越权拉起
 (deny mach-lookup
   (global-name-prefix "com.apple.locationd")
   (global-name-prefix "com.apple.CoreLocation")
   (global-name-prefix "com.apple.airportd")
-  (global-name-prefix "com.apple.wifi"))
+  (global-name-prefix "com.apple.wifi")
+  (global-name "com.apple.coreservices.launchservicesd")
+  (global-name "com.apple.lsd.modifydb"))
 
-;; 3. CFPreferences / NSUserDefaults 只留 Claude 域（藏全局 zh-Hans-CN、中文输入法、微信/v2rayN 偏好域）
+;; 3. CFPreferences / NSUserDefaults 只留 Claude 域与系统默认钥匙串定位域
 (deny user-preference-read user-preference-write)
 (allow user-preference-read user-preference-write
   (preference-domain "com.anthropic.claudefordesktop"))
+(allow user-preference-read
+  (preference-domain "com.apple.security")
+  (preference-domain "com.apple.security-common"))
 
-;; 4. 出网只白名单 localhost:10808、IDE WebSocket 端口、常用 dev 端口
-(deny network-outbound (remote ip "*:*"))
+;; 只允许通道 TCP、必要的系统套接字和明确授权的项目/IDE 端口。
+(deny network-outbound)
 (allow network-outbound
-  (remote tcp "localhost:10808")
-  (remote udp "localhost:10808")
-  (remote tcp (string-append "localhost:" (param "IDE_PORT")))
-  (remote tcp "localhost:3000")
-  (remote tcp "localhost:3001")
-  (remote tcp "localhost:4000")
-  (remote tcp "localhost:4200")
-  (remote tcp "localhost:5000")
-  (remote tcp "localhost:5173")
-  (remote tcp "localhost:5174")
-  (remote tcp "localhost:8000")
-  (remote tcp "localhost:8080")
-  (remote tcp "localhost:8443")
-  (remote tcp "localhost:5432")
-  (remote tcp "localhost:6379")
-  (remote tcp "localhost:27017")
-  ;; [FIX 1] 原版漏了 mDNSResponder，导致沙盒里 getaddrinfo 全挂。
-  ;;         补这条后 DNS 可用，且不额外放开任何 IP 出网。
-  (remote unix-socket (literal "/private/var/run/mDNSResponder")))
+  (remote tcp (string-append "localhost:" (or (param "PROXY_PORT") "10808")))
+  (literal "/private/var/run/mDNSResponder")
+  (literal "/private/var/run/syslog"))
+(if (param "IDE_PORT")
+  (allow network-outbound
+    (remote tcp (string-append "localhost:" (param "IDE_PORT")))))
 
-;; [mihomo 版补丁] 原版白名单假设 claude 是 native installer 布局（~/.local/share/claude/versions）；
-;; 本机是 npm 全局安装，二进制和依赖都在 /opt/homebrew 下，只补只读路径，不放宽任何封禁项。
+;; Homebrew 只读工具链路径（严禁写全局 claude-code 包，避免跨项目持久化篡改）
 (allow file-read*
   (subpath "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code")
   (subpath "/opt/homebrew/opt")
   (subpath "/opt/homebrew/bin")
   (subpath "/opt/homebrew/lib"))
-(allow file-read* file-write*
-  (subpath "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code"))
 
-;; 5. /Applications 全隐，只留 Claude / Chrome / Xcode
+;; 5. /Applications 默认隐藏，仅开放应用与工具所需的只读路径
 (deny file-read* file-write* (subpath "/Applications"))
 (allow file-read-metadata (literal "/Applications"))
 (allow file-read*
@@ -112,41 +105,94 @@
   (literal (string-append (param "HOME_DIR") "/.local"))
   (literal (string-append (param "HOME_DIR") "/.local/bin"))
   (literal (string-append (param "HOME_DIR") "/.local/share"))
-  (literal (string-append (param "HOME_DIR") "/.local/share/claude-ip-guard"))
+  (literal (string-append (param "HOME_DIR") "/.local/share/claude-channel"))
+  (literal (string-append (param "HOME_DIR") "/.local/share/claude-channel/originals"))
   (literal (string-append (param "HOME_DIR") "/.local/state"))
   (literal (string-append (param "HOME_DIR") "/Library"))
   (literal (string-append (param "HOME_DIR") "/Library/Application Support"))
+  (literal (string-append (param "HOME_DIR") "/Library/Application Support/orca"))
+  (literal (string-append (param "HOME_DIR") "/Library/Application Support/orca/claude-profiles"))
   (literal (string-append (param "HOME_DIR") "/Library/Caches"))
   (literal (string-append (param "HOME_DIR") "/Library/Logs"))
   (literal (string-append (param "HOME_DIR") "/Library/Preferences"))
   (literal (string-append (param "HOME_DIR") "/Library/Keychains"))
+  (literal (string-append (param "HOME_DIR") "/.config"))
+  (literal (string-append (param "HOME_DIR") "/.volta"))
   (literal (param "PROJECT_P1"))
   (literal (param "PROJECT_P2"))
   (literal (param "PROJECT_P3"))
   (literal (param "EXT_P1"))
   (literal (param "EXT_P2"))
   (literal (param "EXT_P3")))
+(if (param "PROJECT_P4") (allow file-read-metadata (literal (param "PROJECT_P4"))))
+(if (param "PROJECT_P5") (allow file-read-metadata (literal (param "PROJECT_P5"))))
+(if (param "PROJECT_P6") (allow file-read-metadata (literal (param "PROJECT_P6"))))
+(if (param "GIT_P1") (allow file-read-metadata (literal (param "GIT_P1"))))
+(if (param "GIT_P2") (allow file-read-metadata (literal (param "GIT_P2"))))
+(if (param "GIT_P3") (allow file-read-metadata (literal (param "GIT_P3"))))
+(if (param "GIT_P4") (allow file-read-metadata (literal (param "GIT_P4"))))
+(if (param "GIT_P5") (allow file-read-metadata (literal (param "GIT_P5"))))
+(if (param "GIT_P6") (allow file-read-metadata (literal (param "GIT_P6"))))
 (allow file-read*
-  (subpath (string-append (param "HOME_DIR") "/.local/bin"))
+  (literal (string-append (param "HOME_DIR") "/.local/bin/claude"))
   (subpath (string-append (param "HOME_DIR") "/.local/share/claude"))
-  (literal (string-append (param "HOME_DIR") "/.local/share/claude-ip-guard/claude_cli_sandbox.sh"))
+  (literal (string-append (param "HOME_DIR") "/.local/share/claude-channel/claude_cli_sandbox.sh"))
+  (literal (string-append (param "HOME_DIR") "/ClaudeWorkspace/.gitconfig"))
+  (literal (string-append (param "HOME_DIR") "/.gitconfig"))
+  (literal (string-append (param "HOME_DIR") "/.gitignore_global"))
+  (subpath (string-append (param "HOME_DIR") "/.config/git"))
+  (literal (string-append (param "HOME_DIR") "/Library/Preferences/com.apple.security.plist"))
+  (literal (string-append (param "HOME_DIR") "/.local/share/claude-channel/status.json"))
+  (literal (string-append (param "HOME_DIR") "/.local/share/claude-channel/lock.flag"))
+  (literal (string-append (param "HOME_DIR") "/.local/share/claude-channel/channel_config.json"))
+  (literal (string-append (param "HOME_DIR") "/.local/share/claude-channel/originals/claude"))
   (subpath (string-append (param "HOME_DIR") "/.local/share/uv"))
-  (subpath (string-append (param "HOME_DIR") "/.cargo"))
-  (subpath (string-append (param "HOME_DIR") "/.rustup"))
-  (subpath (string-append (param "HOME_DIR") "/.nvm"))
-  (subpath (string-append (param "HOME_DIR") "/.bun"))
-  (subpath (string-append (param "HOME_DIR") "/.pyenv"))
-  (subpath (string-append (param "HOME_DIR") "/Library/Keychains"))
-  (subpath (param "EXT_BIN_DIR")))
+  (subpath (string-append (param "HOME_DIR") "/.cargo/bin"))
+  (subpath (string-append (param "HOME_DIR") "/.rustup/toolchains"))
+  (subpath (string-append (param "HOME_DIR") "/.nvm/versions"))
+  (subpath (string-append (param "HOME_DIR") "/.volta"))
+  (subpath (string-append (param "HOME_DIR") "/.bun/bin"))
+  (subpath (string-append (param "HOME_DIR") "/.pyenv/versions"))
+  (subpath (string-append (param "HOME_DIR") "/.claude")))
+(if (param "EXT_BIN_PATH")
+  (allow file-read* (literal (param "EXT_BIN_PATH"))))
 (allow file-read* file-write*
   (subpath (string-append (param "HOME_DIR") "/ClaudeWorkspace"))
+  (subpath (string-append (param "HOME_DIR") "/Documents"))
+  (subpath (string-append (param "HOME_DIR") "/Downloads"))
   (subpath (param "PROJECT_DIR"))
   (subpath (string-append (param "HOME_DIR") "/.claude"))
-  (regex #"^/Users/[^/]+/\.claude\.json(\..+)?$")
+  (literal (string-append (param "HOME_DIR") "/.claude.json"))
+  (require-all
+    (subpath (param "HOME_DIR"))
+    (regex #"/[.]claude[.]json([.][-A-Za-z0-9_]+)+$"))
+  (subpath (string-append (param "HOME_DIR") "/Library/Application Support/orca/claude-profiles"))
   (subpath (string-append (param "HOME_DIR") "/.local/state/claude"))
-  (subpath (string-append (param "HOME_DIR") "/.npm"))
+  (subpath (string-append (param "HOME_DIR") "/.npm/_cacache"))
+  (subpath (string-append (param "HOME_DIR") "/.npm/_logs"))
   (subpath (string-append (param "HOME_DIR") "/Library/Caches/ms-playwright"))
   (subpath (string-append (param "HOME_DIR") "/Library/Caches/pip"))
   (subpath (string-append (param "HOME_DIR") "/Library/Application Support/Claude"))
   (subpath (string-append (param "HOME_DIR") "/Library/Logs/Claude"))
   (literal (string-append (param "HOME_DIR") "/Library/Preferences/com.anthropic.claudefordesktop.plist")))
+(if (param "CLAUDE_CONFIG_ROOT")
+  (allow file-read* file-write* (subpath (param "CLAUDE_CONFIG_ROOT"))))
+(if (param "GIT_COMMON_DIR")
+  (allow file-read* file-write* (subpath (param "GIT_COMMON_DIR"))))
+
+;; 8. 末位强拒绝（Seatbelt 后匹配生效）：始终保护通道配置/密钥、守护运行时与非登录钥匙串，仅开放登录钥匙串读写
+(deny file-read* file-write*
+  (subpath (string-append (param "HOME_DIR") "/.config/alma/claude-channel"))
+  (subpath (string-append (param "HOME_DIR") "/Library/Keychains")))
+(allow file-read-metadata file-write*
+  (literal (string-append (param "HOME_DIR") "/Library/Keychains")))
+(allow file-read* file-write*
+  (literal (string-append (param "HOME_DIR") "/Library/Keychains/login.keychain-db"))
+  (require-all
+    (subpath (string-append (param "HOME_DIR") "/Library/Keychains"))
+    (regex #"/Library/Keychains/([.]fl[0-9A-Fa-f]+|lck~login[.]keychain-db|login[.]keychain-db([.][-A-Za-z0-9_]+)?)$")))
+(deny file-write*
+  (subpath "/opt/homebrew")
+  (subpath "/usr/local")
+  (subpath (string-append (param "HOME_DIR") "/.local/share/claude-channel"))
+  (literal (string-append (param "HOME_DIR") "/.claude/settings.json")))

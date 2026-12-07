@@ -7,18 +7,21 @@
   # 沙盒外基线
   /usr/bin/python3 selftest.py
   # 沙盒内
-  sandbox-exec -D HOME_DIR="$HOME" -f claude_daily.sb -- /usr/bin/python3 selftest.py
+  sandbox-exec -D HOME_DIR="$HOME" -f claude_daily.sb -- /usr/bin/python3 selftest.py daily
 
-输出每项一行：BLOCKED（被拦）/ OPEN（放行）。文件名、目录可按需改。
+输出每项一行：BLOCKED（被拦）/ OPEN（放行）。
 """
 
+import errno
 import os
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 
 HOME = os.path.expanduser("~")
-# 档位决定期望值：daily 只管指纹和定位，文件/网络照常
+# 所有档位均限制 IP 出站；strict/paranoid 额外保护凭据。
 PROFILE = (sys.argv[1] if len(sys.argv) > 1 else "strict").strip()
 STRICT = PROFILE in ("strict", "paranoid")
 results = []
@@ -33,57 +36,77 @@ def check(name, fn, want):
         state = "BLOCKED"
         detail = "EPERM"
     except FileNotFoundError:
-        state = "OPEN"
-        detail = "不存在（未拦截）"
+        state = "UNAVAILABLE"
+        detail = "检查目标不存在"
+    except (TimeoutError, socket.timeout) as e:
+        state = "UNKNOWN"
+        detail = f"timeout: {str(e)[:40]}"
+    except OSError as e:
+        if e.errno in (errno.EPERM, errno.EACCES) or "Operation not permitted" in str(e):
+            state = "BLOCKED"
+        else:
+            state = "UNKNOWN"
+        detail = f"{type(e).__name__}: {str(e)[:40]}"
     except Exception as e:
-        state = "BLOCKED" if type(e).__name__ in (
-            "PermissionError", "OSError") and "Operation not permitted" in str(e) else "OPEN"
+        state = "UNKNOWN"
         detail = f"{type(e).__name__}: {str(e)[:40]}"
     ok = (state == "BLOCKED") if want == "block" else (state == "OPEN")
     results.append((name, state, want, ok, detail))
 
 
 def read_file(p):
-    with open(p, "r", encoding="utf-8", errors="ignore") as f:
-        return f.read(40).strip()
+    with open(p, "rb"):
+        return "readable"
 
 
 def listdir(p):
-    return ",".join(os.listdir(p)[:3])
+    with os.scandir(p) as entries:
+        next(entries, None)
+    return "readable"
 
 
 def tcp(host, port, timeout=2.0):
-    s = socket.create_connection((host, port), timeout=timeout)
-    s.close()
-    return "connected"
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return "connected"
+    except ConnectionRefusedError:
+        # ECONNREFUSED proves Seatbelt allowed the outbound connect attempt
+        return "refused (allowed by policy)"
 
 
-def udp53():
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.settimeout(2)
-    s.sendto(b"\x00\x00\x10\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03www\x06google\x03com\x00\x00\x01\x00\x01",
-             ("223.5.5.5", 53))
-    s.recvfrom(64)
-    s.close()
-    return "got reply"
+def write_temp():
+    tmpdir = tempfile.mkdtemp(prefix="cc_selftest_")
+    try:
+        fd, path = tempfile.mkstemp(prefix="probe_", dir=tmpdir)
+        try:
+            os.write(fd, b"ok")
+        finally:
+            os.close(fd)
+        return "ok"
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 def need_output(args, marker=None):
-    """跑命令，拿不到东西（非 0 / 报 Operation not permitted / 输出空）就当被拦。"""
+    """仅根据明确的权限错误或被过滤的预期属性判断限制。"""
     r = subprocess.run(args, capture_output=True, timeout=5)
     out = (r.stdout + r.stderr).decode("utf-8", "ignore")
-    if r.returncode != 0 or "not permitted" in out or "denied" in out.lower() or not out.strip():
-        raise PermissionError(out.strip()[:60] or f"exit={r.returncode}")
+    if "not permitted" in out.lower() or "denied" in out.lower():
+        raise PermissionError("access denied")
+    if r.returncode or not out.strip():
+        raise RuntimeError(f"exit={r.returncode}, no usable response")
     if marker and marker not in out:
         raise PermissionError("no marker")
-    return out.strip()[:40]
+    return "available"
 
 
 def exec_tool(path):
     r = subprocess.run([path], capture_output=True, timeout=5)
     out = (r.stdout + r.stderr).decode("utf-8", "ignore")
-    if "not permitted" in out or "denied" in out.lower() or r.returncode in (126, 127):
-        raise PermissionError(out.strip()[:60])
+    if "not permitted" in out.lower() or "denied" in out.lower():
+        raise PermissionError("access denied")
+    if r.returncode:
+        raise RuntimeError(f"exit={r.returncode}")
     return f"exit={r.returncode}"
 
 
@@ -91,32 +114,31 @@ def exec_tool(path):
 check("ioreg IOPlatformUUID",
       lambda: need_output(["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"], "IOPlatformUUID"),
       "block")
-check("sysctl kern.uuid", lambda: need_output(["sysctl", "-n", "kern.uuid"]), "block")
+check("sysctl kern.uuid", lambda: need_output(["/usr/sbin/sysctl", "-n", "kern.uuid"]), "block")
 check("nvram -p", lambda: need_output(["/usr/sbin/nvram", "-p"]), "block")
 
-# ── 凭据 ─────────────────────────────────────────────────
+# ── 凭据与通道保护 ─────────────────────────────────────────
 check("读 ~/.ssh/config", lambda: read_file(os.path.join(HOME, ".ssh/config")),
       "block" if STRICT else "open")
 check("读 ~/Library/Cookies", lambda: listdir(os.path.join(HOME, "Library/Cookies")),
       "block" if STRICT else "open")
-check("钥匙串可读(登录需要)", lambda: listdir(os.path.join(HOME, "Library/Keychains")), "open")
-
-# ── 日常目录（应当放行）──────────────────────────────────
-check("列 ~/Documents", lambda: listdir(os.path.join(HOME, "Documents")),
+check("读通道配置目录", lambda: listdir(os.path.join(HOME, ".config/alma/claude-channel")), "block")
+check("钥匙串目录隔离", lambda: listdir(os.path.join(HOME, "Library/Keychains")),
       "block" if PROFILE == "paranoid" else "open")
-check("写 /tmp", lambda: open("/tmp/.cc_selftest", "w").write("ok"), "open")
+
+# ── 日常目录 ──────────────────────────────────────────────
+check("列 ~/Desktop", lambda: listdir(os.path.join(HOME, "Desktop")),
+      "block" if PROFILE == "paranoid" else "open")
+check("列 ~/Documents", lambda: listdir(os.path.join(HOME, "Documents")), "open")
+check("写临时目录", write_temp, "open")
 
 # ── 网络 ─────────────────────────────────────────────────
-check("直连 1.1.1.1:443", lambda: tcp("1.1.1.1", 443), "block" if STRICT else "open")
-check("走 10808 通道", lambda: tcp("127.0.0.1", 10808), "open")
+check("非通道 TCP 端口", lambda: tcp("127.0.0.1", 1), "block")
+proxy_port = int(sys.argv[2]) if len(sys.argv) > 2 else 10808
+check(f"走 {proxy_port} 通道", lambda: tcp("127.0.0.1", proxy_port), "open")
 
 # ── 枚举工具 ─────────────────────────────────────────────
 check("exec netstat", lambda: exec_tool("/usr/sbin/netstat"), "block" if STRICT else "open")
-
-try:
-    os.remove("/tmp/.cc_selftest")
-except OSError:
-    pass
 
 print(f"档位: {PROFILE}")
 print(f"{'检查项':<26} {'实测':<9} {'期望':<7}")

@@ -257,27 +257,6 @@ struct ActionButton: View {
     }
 }
 
-// MARK: - 底部特性胶囊
-
-struct Chip: View {
-    let icon: String
-    let text: String
-    var tint: Color = Brand.accent
-
-    var body: some View {
-        HStack(spacing: 5) {
-            Image(systemName: icon)
-                .font(.system(size: 10.5))
-                .foregroundColor(tint)
-            Text(text).font(.system(size: 11))
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(Capsule().fill(Brand.cardBg))
-        .overlay(Capsule().stroke(Brand.cardBorder))
-    }
-}
-
 // MARK: - 全局悬浮 Toast 通知条
 
 struct ToastOverlay: View {

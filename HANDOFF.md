@@ -1,30 +1,86 @@
-# 给 Alma 的发布交接 · Claude 专属通道 v3.1.1
+# 给 Alma 的发布交接 · Claude 专属通道 v3.32
 
-请将当前工作区里的 v3.1.1 源码和 DMG 发布到用户指定的 GitHub 仓库。这份工作区暂未配置 Git remote。发布资产在 `outputs/Claude专属通道-v3.1.1-mihomo.dmg`，Git 会忽略该文件。把它作为 GitHub Release 附件上传。
+本机安装包路径为 `outputs/Claude专属通道-v3.32-mihomo.dmg`。Git 忽略 DMG 文件。对外分发的签名、公证和源码条件见下文。
 
 ## 发布内容
 
+- 对外版本以用户的 v3.30 为基线，小改动按 0.01 递增。
+- v3.32 最多等 8 秒让 Mihomo 完成拨号并登记连接。全量核验对关闭或到期仍无代理链的探测重试一次。连接仍须实际命中绑定策略组和节点后才能通过。
+- v3.3.2 在换绑失败后尝试恢复切换前的选择，并直列阻塞的域名。若仅 Stripe 未通过，需新版运行桥才能显式仅换绑 Claude；付款仍由逐连接核验约束。
+- v3.3.1 将规则监控的五分钟流量图改为两条曲线，并按可用宽度排列筛选、搜索和排序控件。首次探测 Python 改在后台执行，避免窗口初始化过程中同步等待子进程。
+- v3.3.0 在「安全自检」加入规则与目录、客户端连接和组件版本。选择具体项目后，「项目权限 → 运行诊断」也会比较生效规则与随包基线。旧版「七项核验」保留独立入口。
+- v3.2.0 新增「项目权限」，可按项目启用外置 Git 元数据只读访问、Ego Lite、登录钥匙串写入和固定 TCP 回环端口。保存或撤销后，重新启动受守护沙盒保护的 Claude Code / IDE 进程以应用权限。
+- `doctor --json --project <目录>` 与权限页「运行诊断」共用诊断逻辑，检查控制器、桥、三域名实际代理链、Git 索引与历史、钥匙串、Ego Lite 和本机端口。
 - 「接入本机 Mihomo」向导支持 Clash Party 自动发现、Clash Verge Rev 的本机 HTTP 外部控制器，以及手动连接 Unix socket。
-- 用户在原客户端使用自己的订阅并选定节点。应用读取实际的混合端口和策略组。验证 `claude.ai`、`api.anthropic.com` 和 `js.stripe.com` 的实际代理链后，保存设置并启动专属通道。HTTP 控制密钥存在 macOS 钥匙串，可选的 IP 防漏守护仍通过启动中心开启。
+- 用户在自己的 Mihomo 客户端选定节点。向导验证 `claude.ai`、`api.anthropic.com` 和 `js.stripe.com` 的实际代理链后保存设置。HTTP 控制密钥按端点存入 `~/.config/alma/claude-channel/.controller_secret`，文件权限为 `0600`，目录为 `0700`。CLI / IDE 接管由用户在启动中心开启。
 - 修正规则监控把其他代理组判为合规的问题。桥在转发请求前核对连接的策略组和节点。核心断开时关闭已有隧道并拒绝新连接，通过重新核验后恢复。保护适用于经过专属通道的流量。
 - v3.1.1 修正 HTTPS 路由审计。前置规则和后续确定匹配指向同一组时，面板显示可确认的目标。前置规则可能改变目标时，面板标为「待核验」。本机规则实测 24 条符合预期、2 条仅观察。
 
 ## 产物与复验
 
-- 推荐 Release 标签 `v3.1.1`。适用于 Apple Silicon Mac、macOS 13 及以上，并需要可用的 `/usr/bin/python3`。包使用 ad-hoc 签名。
-- 当前 DMG 的 SHA-256 为 `50d621170d329ff13071cd9ef605c99e13731c78260292f7d7ebdf77f803675e`。如重新构建，在 Release 描述里使用新产物的校验值。
+- 适用于 Apple Silicon Mac、macOS 13 及以上。需要 Python 3.9 或更新版本，应用支持 Homebrew、python.org 和已安装的 Apple 开发工具提供的解释器。
+- 构建清单只安装本项目的引擎、独立 Mihomo 守护、包装器、自检和五份沙盒规则。旧版 `_upstream_guard.py`、`original_ide.sb.tmpl`、参考探针和开发机工作台工具均不在清单内。
+
+### v3.32 本机验收
+
+- 构建号 334，DMG SHA-256 为 `9b96e47a8188e2f12b57e246ea37ff9bdc25f74b7f5c7c49e9e6666158114abc`。89 项回归测试、DMG 完整性、只读挂载和应用严格签名校验通过。
+- 在隔离的 Mihomo v1.19.34 上，从挂载包执行真实换绑。3 秒多才登记的 Claude 连接通过，API 首次拨号超时后重试通过，错组 Stripe 未发送 HTTPS 请求且换绑回退。在隔离配置中前置 `DOMAIN,js.stripe.com,Claude` 后，三域通过并保存新绑定。
+- 本机 Clash Party 的 `stripe.com → ChatGPT` 来自订阅「守候双源完整配置」。本机可在该订阅现有的规则覆写 `prepend` 中加入 `DOMAIN,js.stripe.com,Claude`，并放在订阅通用规则之前。需要多台设备一起使用时，可在 Sub-Store 生成的完整配置里调整优先级。
+
+### v3.31 本机验收
+
+- 构建号 333，DMG SHA-256 为 `2d86b7b45941fc1cdff9a2ba348968127f50834f8eb46ffc676147bca3f10d7f`。88 项回归测试通过。DMG 校验、只读挂载、应用严格签名校验及包内版本诊断通过。
+- 本机当前选择的节点通过 `claude.ai` 和 `api.anthropic.com` 的实际代理链核验。`js.stripe.com` 的代理链与绑定目标不符。运行中的桥与新版代码指纹不一致，显式仅换绑 Claude 前需先在换绑页更新并重启通道。
+
+### v3.3.2 本机验收
+
+- 构建号 332，DMG SHA-256 为 `145fc9a8779b3f61564bcac67e63b25828b8ae50210c9531e3f780e8435974d0`。88 项回归测试通过。DMG 校验、只读挂载、应用严格签名校验与构建包对照通过。
+- 使用隔离控制器、TLS 探测服务和挂载包的真实桥，验证了全量换绑遇 Stripe 走错组时回退，显式仅换绑后 Anthropic API 获准建连而 Stripe 仍被拒绝，以及三域名均通过时正常保存。前两项从 SwiftUI 节点换绑页实际操作验证。
+- 本机真实 Clash Party 的当前候选已通过 `claude.ai` 和 `api.anthropic.com`，`js.stripe.com` 仍走 `ChatGPT`。当前已运行的背景桥来自旧版持久化路径，需要在新版中更新并重启，才能仅换绑。此次验收使用隔离配置，未改动真人使用的绑定和分流。
+
+### v3.3.1 本机验收
+
+- 本机 ad-hoc 构建 331，DMG 的 SHA-256 为 `d24185ce3867872bf37f2c343cd312feac4295cb3b76635a9e92b3c79d7cc622`。只读挂载校验和应用严格签名校验通过。挂载包连续三次正常启动，85 项已有回归测试通过。
+- 使用隔离的五秒采样数据，在实际窗口核对两条曲线、分钟刻度、切换「已命中」、输入搜索以及清除搜索。以同一规则监控视图分别验证 590 和 910 点宽度，控件在较窄区域自动换到两行，在较宽区域保持单行。
+
+### v3.3.0 本机验收
+
+- 安装包 SHA-256 为 `c50891fb4dca41a22f5aa5746fe012fc7f566c5787298612cbc47a4981de423c`，构建号 330。85 项回归测试通过。挂载包内应用通过严格签名校验，运行资源逐字节对应本工作树。本包为启用 Hardened Runtime 的本机 ad-hoc 构建。
+- 使用挂载包的引擎与本地 HTTPS 测试服务，分别让真实签名的 Claude Code 与专用 Chrome 建立连接。两次均只出现对应客户端的近期观测；本机缺少 Claude Desktop，桌面端归属由回归用例覆盖。过短且来不及确认进程归属的连接可能没有记录。
+- 用实际安装的旧规则测量，`Documents` 和 `Downloads` 均显示当前可读写、随包全量隔离规则均受限。配置文件在两者下均受限。探测限于路径本身的 Seatbelt 数据访问决定。
+- 独立临时运行时中更换磁盘代码后，组件页保留运行中进程的启动指纹，单独报告磁盘副本的差异。本机原有桥和守护未上报新版指纹，诊断将运行身份列为未知。已从挂载后的 SwiftUI 窗口验证目录对照、三项未观测状态、组件版本、刷新、旧七项核验及进入项目权限页。
+
+### v3.2.0 本机记录
+
+- v3.2.0 修复包 SHA-256 为 `736bec5db854824ffac8f9585df3e61d9c7e9d72124cfe3a848b1f0ef278d9b8`。应用为 arm64，采用 ad-hoc 签名并启用 Hardened Runtime。
+- 51 项回归测试通过。DMG 校验通过，只读挂载后的应用通过 `codesign --verify --deep --strict`，与构建目录逐字节一致。
+- 使用独立 Mihomo、测试节点和仅在临时测试进程中信任的本地 TLS 证书，验证了 SOCKS5 成功传输、切换模式后关闭已有 HTTP 隧道、恢复规则模式后重新核验。挂载后的 CLI 验证了控制器认证、失效上游下的 HTTP 与 SOCKS5 拒绝、项目端口授予和撤销、诊断及守护演练。在无可用出口的测试配置中，原生 `--selftest` 输出七项结果并返回失败。
+- 挂载后的 SwiftUI 窗口显示通道停用并禁用三个启动入口和复制代理按钮。小火箭分享默认关闭；开启后，会话地址的 GET 和 HEAD 返回 200，错误路径返回 404，POST 返回 405。离开页面后，同一端口拒绝连接。
+- 在本机真实 Clash Party 特权服务模式下，挂载包的接入向导已找到 Mihomo `v1.19.34`、混合端口 `7890` 和 30 个可选策略组。`claude.ai` 和 `api.anthropic.com` 通过实际代理链核验。`js.stripe.com` 命中 `ChatGPT` 组，与绑定的 `Claude` 组不符，三域名整体验证被拦截。本机未安装 Claude Desktop，实际桌面启动待验证。
+- 用只读挂载包刷新本机 `checks --json`，`ide_sandbox` 和 `telemetry` 均为 `ok`。自检使用已安装的旧版 IDE 规则，未指定 IDE 时复用专属通道端口。六个域名由本机 Clash Party 当前配置的前置 `REJECT` 执行，原有 49,580 条运行规则的相对顺序经核对保持一致。其他机器需核对各自的 Mihomo 规则。
+
+### v3.32 构建与复验命令
 
 ```bash
 bash build.sh
-hdiutil verify 'outputs/Claude专属通道-v3.1.1-mihomo.dmg'
+hdiutil verify 'outputs/Claude专属通道-v3.32-mihomo.dmg'
 codesign --verify --deep --strict 'build/Claude 专属通道.app'
-shasum -a 256 'outputs/Claude专属通道-v3.1.1-mihomo.dmg'
+shasum -a 256 'outputs/Claude专属通道-v3.32-mihomo.dmg'
 ```
 
-已验证 Clash Party 自动发现，独立 Mihomo 的 HTTP 和 Unix 控制器、错误密钥、钥匙串凭据在 LaunchAgent 中解锁、核心停机与恢复，以及同一节点挂在错误策略组时的拒绝。运行了打包后的 SwiftUI 向导，核验三域名通过时可保存，Stripe 走错组时会显示实际组并隐藏保存。保存与启动由隔离的真实 LaunchAgent 验证。挂载后的 DMG 通过签名校验，资源里只有应用资源和程序，没有本机配置、订阅或运行数据。
+### 修复前安装包的历史记录
+
+旧 v3.2.0 安装包的 SHA-256 为 `8a3788bae9da4f1be760ca8f27117e18150e9b942e7a6a9ed4ce536a68d31336`。下列记录来自该包和更早版本。旧 v3.2.0 通过了 DMG 校验和挂载后签名检查，实时诊断确认工作台的 Git、Ego Lite 和登录钥匙串访问可用。`claude.ai` 和 `api.anthropic.com` 命中绑定代理链，`js.stripe.com` 实测与绑定不符。XNU 验证了项目隔离与撤销对新进程生效。
+
+在挂载后的 SwiftUI 应用中，用临时项目验证了选择目录、拒绝保留代理端口、保存 TCP 回环授权、显示实时诊断和撤销授权。保存后只有该项目的新沙盒进程可连接测试端口，撤销后该项目的新进程也被拦截。应用自检通过 5 项，另 2 项因未安装 Claude 桌面版而不适用。旧 Stripe 自检收到 HTTP 200，表示目标可达。`doctor` 会进一步检查该连接的策略组和节点是否符合绑定。
+
+v3.1.1 已验证 Clash Party 自动发现，独立 Mihomo 的 HTTP 和 Unix 控制器、错误密钥、钥匙串凭据在 LaunchAgent 中解锁、核心停机与恢复，以及同一节点挂在错误策略组时的拒绝。通过打包后的 SwiftUI 向导验证了三域名通过时可保存，以及 Stripe 走错组时显示实际组并隐藏保存。保存与启动由隔离的真实 LaunchAgent 验证。
 
 Clash Verge Rev 上的接入入口按其文档设计。本机验证使用独立 Mihomo，发布说明可标注 Verge Rev 客户端实机待验。可在 Verge Rev 开启「外部控制」后用回环地址、控制密钥，以及指向同一策略组的三域名规则复验。
 
-## 公开发布前核对来源
+## 对外发布条件
 
-`SPEC.md` 记载 `upstream-ref/` 来自已安装原版应用的资源，`daemon/_upstream_guard.py` 是其中的脚本副本，构建会将守护脚本和沙盒资源带进 DMG。当前仓库未记录这些原版资源的再分发许可。发布源代码或附件前，请核对这些文件的授权是否覆盖计划中的发布范围，并在仓库里保留相应许可和署名。
+1. 先审阅并提交本次源码、测试及运行所需的新增文件。从该提交重新构建，记录提交哈希、DMG 的 SHA-256，再给同一提交打标签。
+2. 本机构建使用 ad-hoc 签名与 Hardened Runtime。设置 `SIGN_IDENTITY` 为有效的 Developer ID Application 身份可签名应用及磁盘映像。再设置 `NOTARIZE_PROFILE` 为 `notarytool` 已配置的凭据名称，可提交公证并装订、验证 DMG 票据。对外发布应核验最终签名与票据。
+3. `upstream-ref/` 和 `engine/profiles/reference/` 保留了第三方来源材料，仓库未提供再分发许可。构建按清单排除这些目录，Desktop 和 Updater 使用本项目的资源访问规则。公开源码及其历史前，应核对其中参考资料和衍生代码的权利。
+4. 使用自带订阅在目标机器上重新验证实际代理链。Ego Lite 在宿主浏览器进程中运行，项目授权应与使用需求一致。

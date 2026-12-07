@@ -4,14 +4,15 @@ struct LaunchCenterView: View {
     @ObservedObject var store: ChannelStore
     let openSetup: () -> Void
 
-    private var isUnlocked: Bool { store.status?.ok == true }
+    private var isUnlocked: Bool { store.status?.canLaunch == true }
     private var desktopInstalled: Bool { store.status?.desktopInstalled == true }
     private var channelUp: Bool { store.status?.channelRunning == true }
     private var guardUp: Bool { store.status?.guardRunning == true }
     private var needsSetup: Bool { store.setupCurrent?.configured == false }
 
     private var tzShort: String {
-        (store.status?.tz ?? "America/New_York").replacingOccurrences(of: "America/", with: "US / ")
+        guard let tz = store.status?.validatedTimezone else { return "无效时区" }
+        return tz.replacingOccurrences(of: "America/", with: "US / ")
     }
 
     var body: some View {
@@ -28,8 +29,7 @@ struct LaunchCenterView: View {
                     icon: "safari",
                     iconTint: Brand.orange,
                     title: "Claude 网页安全版",
-                    badge: ("养号／订阅推荐", Brand.orange),
-                    desc: "独立纯净 Chrome 环境 · 自动对齐出口时区（\(tzShort)）· 原生封死本地 DNS 预解析与 WebRTC"
+                    desc: "使用独立 Chrome 配置、专属 SOCKS 代理和通道时区（\(tzShort)）。"
                 ) {
                     Button {
                         store.openWebProfileFolder()
@@ -54,7 +54,7 @@ struct LaunchCenterView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(isUnlocked ? Brand.accent : .gray)
-                    .disabled(!isUnlocked)
+                    .disabled(!isUnlocked || store.isRunning("open_web"))
                 }
 
                 // 卡片 2：桌面安全版
@@ -63,9 +63,9 @@ struct LaunchCenterView: View {
                     iconTint: Brand.green,
                     title: "Claude 桌面安全版",
                     badge: desktopInstalled
-                        ? ("XNU 内核沙盒 · 已就绪", Brand.green)
-                        : ("XNU 内核沙盒 · 未安装", .secondary),
-                    desc: "内核级封死桌面/文稿/.ssh/日常浏览器/微信与 Wi-Fi 定位，仅开放专属代码区，自动离线验签静默更新"
+                        ? ("Desktop 已安装", Brand.green)
+                        : ("Desktop 未安装", .secondary),
+                    desc: "启动前核验绑定出口，使用桌面端 Seatbelt 规则与本机通道代理打开 Claude。"
                 ) {
                     Button {
                         store.openWorkspaceFolder()
@@ -79,17 +79,20 @@ struct LaunchCenterView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                 } action: {
+                    let launchingDesktop = store.isRunning("open_desktop")
                     Button {
                         store.openDesktop()
                     } label: {
                         Label(
-                            !desktopInstalled ? "需先安装桌面版" : (isUnlocked ? "沙盒启动桌面版" : "已防漏锁定"),
+                            !desktopInstalled ? "需先安装桌面版"
+                                : (launchingDesktop ? "正在沙盒启动…"
+                                : (isUnlocked ? "沙盒启动桌面版" : "已防漏锁定")),
                             systemImage: desktopInstalled && isUnlocked ? "display" : "lock.fill"
                         )
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(desktopInstalled && isUnlocked ? Brand.green : .gray)
-                    .disabled(!desktopInstalled || !isUnlocked)
+                    .disabled(!desktopInstalled || !isUnlocked || launchingDesktop)
                 }
 
                 // 卡片 3：Claude Code 终端 & 通道总控
@@ -108,11 +111,11 @@ struct LaunchCenterView: View {
                                 Text("Claude Code 终端 & 通道守护总控")
                                     .font(.system(size: 14.5, weight: .semibold))
                                 StatusPill(
-                                    text: channelUp ? "10808 在线" : "通道未启",
+                                    text: channelUp ? "通道在线" : "通道未启",
                                     color: channelUp ? Brand.green : .secondary
                                 )
                             }
-                            Text("管理 127.0.0.1:10808 住宅隧道常驻、IP 防漏守护（自动接管 claude 软链）与 XNU 沙盒档位")
+                            Text("管理本机通道、IP 防漏守护与 Claude Code 沙盒档位")
                                 .font(.system(size: 11.5))
                                 .foregroundColor(.secondary)
                         }
@@ -126,8 +129,8 @@ struct LaunchCenterView: View {
                     // 通道 & 守护 开关控制条
                     HStack(spacing: 10) {
                         serviceSwitchTile(
-                            title: "10808 专属通道",
-                            subtitle: channelUp ? "LaunchAgent 常驻监听中" : "未启动（需开启以供浏览器/CLI）",
+                            title: "本机专属通道",
+                            subtitle: channelUp ? (store.status?.loopbackEndpoint ?? "本机监听中") : "未启动（需开启以供浏览器/CLI）",
                             active: channelUp,
                             actionId: "toggle_channel",
                             buttonTitle: channelUp ? "停止通道" : "启动通道",
@@ -138,7 +141,7 @@ struct LaunchCenterView: View {
 
                         serviceSwitchTile(
                             title: "IP 防漏守护 & CLI 接管",
-                            subtitle: guardUp ? "1.5s 实时巡检 · 已接管 claude" : "未开启（手动 run/sandbox 仍核验）",
+                            subtitle: guardUp ? "后台守护已启动" : "未开启（手动 run/sandbox 仍核验）",
                             active: guardUp,
                             actionId: "toggle_guard",
                             buttonTitle: guardUp ? "停止守护" : "启动守护",
@@ -158,7 +161,7 @@ struct LaunchCenterView: View {
                             Text("关闭").tag("off")
                             Text("零打扰").tag("daily")
                             Text("通道锁定").tag("strict")
-                            Text("原版全量").tag("paranoid")
+                            Text("全量隔离").tag("paranoid")
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
@@ -174,6 +177,7 @@ struct LaunchCenterView: View {
                         .buttonStyle(.borderedProminent)
                         .tint(Brand.accent)
                         .keyboardShortcut(.defaultAction)
+                        .disabled(!isUnlocked || store.isRunning("open_code"))
                     }
                 }
                 .padding(14)
@@ -181,14 +185,12 @@ struct LaunchCenterView: View {
                 .overlay(RoundedRectangle(cornerRadius: 12).stroke(Brand.cardBorder))
                 .shadow(color: Color.black.opacity(0.03), radius: 3, x: 0, y: 1)
 
-                // 底部四枚安全特性胶囊
-                HStack(spacing: 8) {
-                    Chip(icon: "lock.shield", text: "私人目录零读取")
-                    Chip(icon: "wifi.slash", text: "Wi-Fi 定位已屏蔽")
-                    Chip(icon: "arrow.down.circle", text: "更新器离线包裹")
-                    Chip(icon: "network", text: "HTTP/SOCKS5 自动适配")
-                    Spacer()
+                Button {
+                    store.selectedTab = .security
+                } label: {
+                    Label("查看客户端连接与实际保护范围", systemImage: "checkmark.shield")
                 }
+                .buttonStyle(.link)
             }
             .padding(.horizontal, 22)
             .padding(.bottom, 18)
@@ -221,14 +223,23 @@ struct LaunchCenterView: View {
 
     private var lockBanner: some View {
         let bound = store.status?.boundNode
-        let hint = bound.flatMap { $0.isEmpty ? nil : "请在代理客户端中将策略组切回「\($0)」，然后等待通道重新核验。" }
-            ?? store.status?.reasons?.first ?? "请使用配置向导连接代理客户端并核验节点。"
+        let title = !channelUp
+            ? "专属通道未启动，启动入口已锁定"
+            : "通道未通过核验，启动入口已锁定"
+        let hint: String = {
+            if !channelUp {
+                return "请先在下方启动本机专属通道，再打开 Claude。"
+            }
+            if store.status?.validatedTimezone == nil { return "请在「节点换绑」中选择有效的通道时区。" }
+            return bound.flatMap { $0.isEmpty ? nil : "请在代理客户端中将策略组切回「\($0)」，然后等待通道重新核验。" }
+                ?? store.status?.reasons?.first ?? "请使用配置向导连接代理客户端并核验节点。"
+        }()
         return HStack(alignment: .center, spacing: 12) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundColor(Brand.red)
                 .font(.system(size: 18))
             VStack(alignment: .leading, spacing: 3) {
-                Text("当前未连接专属住宅节点，启动入口已自动防漏锁定")
+                Text(title)
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundColor(Brand.red)
                 Text(hint)
@@ -237,11 +248,24 @@ struct LaunchCenterView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer()
-            Button("去切节点") {
-                store.selectedTab = .nodes
+            if !channelUp {
+                ActionButton(
+                    store: store,
+                    actionId: "toggle_channel",
+                    title: "启动通道",
+                    runningTitle: "启动中…",
+                    prominent: true,
+                    controlSize: .small
+                ) {
+                    store.toggleChannel()
+                }
+            } else {
+                Button("去切节点") {
+                    store.selectedTab = .nodes
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
         }
         .padding(13)
         .background(RoundedRectangle(cornerRadius: 12).fill(Brand.red.opacity(0.06)))

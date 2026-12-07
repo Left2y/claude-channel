@@ -1,0 +1,26 @@
+#!/bin/sh
+set -eu
+
+case "${1:---dom}" in
+  --dom) mode=--dump-dom ;;
+  --screenshot) mode="--screenshot=$PWD/workbench-8140.png" ;;
+  *) printf '%s\n' 'Usage: claude-workbench-browser [--dom|--screenshot]' >&2; exit 2 ;;
+esac
+if [ "$#" -gt 1 ]; then
+  printf '%s\n' 'Usage: claude-workbench-browser [--dom|--screenshot]' >&2
+  exit 2
+fi
+
+profile=$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/claude-workbench-browser.XXXXXX")
+trap '/bin/rm -rf -- "$profile"' EXIT
+if [ "${CLAUDE_XNU_SANDBOXED:-0}" = 1 ]; then
+  # Chromium cannot initialize a second Seatbelt policy inside the caller's policy.
+  set -- --no-sandbox
+else
+  set --
+fi
+
+'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' \
+  "$@" --headless --no-first-run --disable-default-apps \
+  --disable-background-networking --disable-crash-reporter --disable-gpu \
+  --user-data-dir="$profile" "$mode" http://127.0.0.1:8140/

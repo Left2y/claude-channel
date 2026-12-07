@@ -45,9 +45,16 @@ struct RoutesDashboardView: View {
     }
 
     private var maxBucketY: Int {
-        let m = history.map { $0.passHits + $0.rejectHits }.max() ?? 0
-        return max(4, m + 1)
+        max(2, history.reduce(0) { max($0, max($1.passHits, $1.rejectHits)) })
     }
+
+    private static let axisTime: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .autoupdatingCurrent
+        formatter.dateFormat = "HH:mm"
+        return formatter
+    }()
 
     private var lastRefreshText: String {
         guard let d = store.lastRoutesRefresh else { return "等待首次采集" }
@@ -253,12 +260,12 @@ struct RoutesDashboardView: View {
         let recentSum = history.reduce(0) { $0 + $1.passHits + $1.rejectHits }
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("近 5 分钟实时脉冲（5s/桶）")
+                Text("近 5 分钟连接趋势（每 5 秒）")
                     .font(.system(size: 11.5, weight: .semibold))
                 Spacer()
                 HStack(spacing: 8) {
-                    legendDot("放行", Brand.green)
-                    legendDot("拦截", Brand.orange)
+                    trendLegend("放行", Brand.green)
+                    trendLegend("拦截", Brand.orange, dash: [4, 3])
                 }
             }
 
@@ -266,18 +273,22 @@ struct RoutesDashboardView: View {
                 Chart {
                     ForEach(history) { b in
                         let dt = Date(timeIntervalSince1970: TimeInterval(b.ts))
-                        BarMark(
+                        LineMark(
                             x: .value("时间", dt),
                             y: .value("命中", b.passHits),
-                            width: .fixed(3.5)
+                            series: .value("类型", "住宅放行")
                         )
+                        .interpolationMethod(.monotone)
+                        .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
                         .foregroundStyle(by: .value("类型", "住宅放行"))
 
-                        BarMark(
+                        LineMark(
                             x: .value("时间", dt),
                             y: .value("命中", b.rejectHits),
-                            width: .fixed(3.5)
+                            series: .value("类型", "遥测拦截")
                         )
+                        .interpolationMethod(.monotone)
+                        .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round, dash: [4, 3]))
                         .foregroundStyle(by: .value("类型", "遥测拦截"))
                     }
                 }
@@ -287,11 +298,17 @@ struct RoutesDashboardView: View {
                 ])
                 .chartLegend(.hidden)
                 .chartYScale(domain: 0...maxBucketY)
+                .chartXScale(range: .plotDimension(startPadding: 16, endPadding: 16))
                 .chartXAxis {
-                    AxisMarks(values: .stride(by: .minute, count: 1)) { _ in
+                    AxisMarks(values: .stride(by: .minute, count: 1)) { value in
                         AxisGridLine().foregroundStyle(Color.primary.opacity(0.06))
-                        AxisValueLabel(format: .dateTime.hour().minute())
-                            .font(.system(size: 9))
+                        if let time = value.as(Date.self) {
+                            AxisValueLabel {
+                                Text(Self.axisTime.string(from: time))
+                                    .font(.system(size: 9).monospacedDigit())
+                                    .fixedSize()
+                            }
+                        }
                     }
                 }
                 .chartYAxis {
@@ -303,7 +320,7 @@ struct RoutesDashboardView: View {
                 .frame(height: 132)
 
                 if recentSum == 0 {
-                    Text(watching ? "近 5 分钟暂无新连接脉冲，访问 Claude 后自动绘出波形" : "开启采集后记录每 5s 流量脉冲")
+                    Text(watching ? "近 5 分钟暂无新连接" : "开启采集后显示连接趋势")
                         .font(.system(size: 10.5))
                         .foregroundColor(.secondary)
                         .padding(.horizontal, 10)
@@ -406,9 +423,14 @@ struct RoutesDashboardView: View {
         .frame(height: 132)
     }
 
-    private func legendDot(_ title: String, _ color: Color) -> some View {
+    private func trendLegend(_ title: String, _ color: Color, dash: [CGFloat] = []) -> some View {
         HStack(spacing: 4) {
-            Circle().fill(color).frame(width: 6, height: 6)
+            Path { path in
+                path.move(to: CGPoint(x: 1, y: 2))
+                path.addLine(to: CGPoint(x: 16, y: 2))
+            }
+            .stroke(color, style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: dash))
+            .frame(width: 17, height: 4)
             Text(title).font(.system(size: 10)).foregroundColor(.secondary)
         }
     }
@@ -421,43 +443,16 @@ struct RoutesDashboardView: View {
 
     private var domainTableCard: some View {
         VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 8) {
-                Picker("", selection: $filter) {
-                    ForEach(RouteFilter.allCases) { f in
-                        Text(f.rawValue).tag(f)
-                    }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    filterPicker
+                    Spacer(minLength: 8)
+                    searchAndSort
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(maxWidth: 270)
-                .controlSize(.small)
-
-                Spacer()
-
-                HStack(spacing: 4) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 10.5))
-                        .foregroundColor(.secondary)
-                    TextField("过滤域名或规则…", text: $searchText)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 11))
-                        .frame(width: 120)
-                    if !searchText.isEmpty {
-                        Button { searchText = "" } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 10))
-                                .foregroundColor(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                    }
+                VStack(alignment: .leading, spacing: 8) {
+                    filterPicker
+                    searchAndSort
                 }
-                .padding(.horizontal, 7)
-                .padding(.vertical, 4)
-                .background(RoundedRectangle(cornerRadius: 7).fill(Color(nsColor: .textBackgroundColor).opacity(0.6)))
-
-                Toggle("按热度", isOn: $sortByHits)
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 11))
             }
 
             if filteredItems.isEmpty {
@@ -480,6 +475,47 @@ struct RoutesDashboardView: View {
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 11).fill(Brand.cardBg))
         .overlay(RoundedRectangle(cornerRadius: 11).stroke(Brand.cardBorder))
+    }
+
+    private var filterPicker: some View {
+        Picker("域名筛选", selection: $filter) {
+            ForEach(RouteFilter.allCases) { item in Text(item.rawValue).tag(item) }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .controlSize(.small)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var searchAndSort: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 4) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.secondary)
+                TextField("过滤域名或规则…", text: $searchText)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11))
+                    .frame(width: 120)
+                if !searchText.isEmpty {
+                    Button { searchText = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 10))
+                            .foregroundColor(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清除搜索")
+                }
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 4)
+            .background(RoundedRectangle(cornerRadius: 7).fill(Color(nsColor: .textBackgroundColor).opacity(0.6)))
+
+            Toggle("按热度", isOn: $sortByHits)
+                .toggleStyle(.checkbox)
+                .font(.system(size: 11))
+        }
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     private func domainRow(_ r: RouteItem) -> some View {

@@ -10,9 +10,10 @@ struct ClaudeChannelApp: App {
             let r = ChannelStore.callSync(["checks", "--json"])
             if let rep = ChannelStore.decodeJSON(r.text, CheckReport.self, label: "CheckReport") {
                 for it in rep.items {
-                    print("[\(it.state)] \(originalCheckTitles[it.key] ?? it.title) — \(it.detail)")
+                    print("[\(it.state)] \(securityCheckTitles[it.key] ?? it.title) — \(it.detail)")
                 }
-                exit(0)
+                if let error = rep.error { print(error) }
+                exit(r.code == 0 && rep.passed ? 0 : 1)
             }
             print("checks decode FAILED:\n\(r.text)")
             exit(2)

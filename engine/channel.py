@@ -55,10 +55,14 @@ from contextlib import contextmanager, redirect_stdout
 if __name__ == "__main__" and sys.flags.isolated:
     sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
+import clash_override
 import client_evidence
+import exit_history
 import mihomo
 import project_permissions
 import runtime_evidence
+
+APP_VERSION = "3.40"
 
 HOME = os.path.expanduser("~")
 CFG_DIR = os.path.join(HOME, ".config/alma/claude-channel")
@@ -517,9 +521,19 @@ def verify(cfg, *, all_hosts=False, secret=None):
             if trace:
                 res.update(ip=trace["ip"], family=ip_family(trace["ip"]),
                            loc=trace.get("loc", ""), colo=trace.get("colo", ""))
+                try:
+                    exit_history.record_exit(STATE_DIR, trace["ip"], loc=trace.get("loc", ""), ts=res["ts"])
+                except OSError:
+                    pass
             res["checks"].append({"host": host, "ok": True,
                                   "detail": f"{cfg['group']} → {res['node']}"})
     res["ok"] = not res["reasons"]
+    try:
+        snap = exit_history.check_collision(STATE_DIR, res.get("ip", ""))
+    except OSError:
+        snap = {"active_snapshot": False, "post_reset_ip_collision": False, "message": ""}
+    res["reset_snapshot"] = snap
+    res["post_reset_ip_collision"] = bool(snap.get("post_reset_ip_collision"))
     return res
 
 
@@ -979,7 +993,9 @@ def pid_alive(pid):
 
 INSTALLED_ENGINE_DIR = os.path.join(STATE_DIR, "engine")
 _ENGINE_FILES = ("channel.py", "mihomo.py", "project_permissions.py", "doctor.py",
-                 "policy_evidence.py", "client_evidence.py", "runtime_evidence.py", "profiles/selftest.py",
+                 "policy_evidence.py", "client_evidence.py", "runtime_evidence.py",
+                 "clash_override.py", "exit_history.py", "negative_probe.py",
+                 "diag_report.py", "update_check.py", "profiles/selftest.py",
                  "profiles/claude_daily.sb", "profiles/claude_strict.sb", "profiles/claude_paranoid.sb")
 _DAEMON_FILES = ("claude_ip_guard.py", "claude_cli_sandbox.sh", "profiles/claude_desktop.sb", "profiles/claude_updater.sb")
 
@@ -1131,6 +1147,18 @@ def cmd_status(cfg, as_json=False):
 
     guard_running = bool(_launchd_pid(GUARD_LABEL))
     watch_pid = routes_watch_running()
+    raw_ip = st.get("ip", "") if isinstance(st, dict) else ""
+    try:
+        eh_summary = exit_history.get_summary(STATE_DIR, current_ip=raw_ip)
+    except OSError:
+        eh_summary = {
+            "window_hours": 48, "unique_ips": 0, "drift_count": 0, "locs": [],
+            "last_ts": None, "current_ip_masked": mask(raw_ip), "recent": [],
+            "snapshot": {"active_snapshot": False, "post_reset_ip_collision": False, "message": ""},
+            "post_reset_ip_collision": False,
+        }
+    reset_snap = eh_summary.get("snapshot") or {"active_snapshot": False, "post_reset_ip_collision": False, "message": ""}
+    collision = bool(eh_summary.get("post_reset_ip_collision"))
 
     out = {
         "channel": "up" if channel_running else ("port-open" if up else "down"),
@@ -1139,7 +1167,7 @@ def cmd_status(cfg, as_json=False):
         "pid": pid if running else 0,
         "group": st.get("group", cfg["group"]),
         "node": st.get("node", "") or cur_node,
-        "egress_ip": mask(st.get("ip", "")),
+        "egress_ip": mask(raw_ip),
         "family": st.get("family", ""),
         "loc": st.get("loc", ""),
         "colo": st.get("colo", ""),
@@ -1156,6 +1184,9 @@ def cmd_status(cfg, as_json=False):
         "watch_running": bool(watch_pid > 0),
         "watch_pid": watch_pid,
         "desktop_installed": os.path.exists("/Applications/Claude.app"),
+        "exit_history": eh_summary,
+        "reset_snapshot": reset_snap,
+        "post_reset_ip_collision": collision,
     }
     if as_json:
         print(json.dumps(out, ensure_ascii=False, indent=2))
@@ -1170,6 +1201,9 @@ def cmd_status(cfg, as_json=False):
     print(f"策略组   : {cfg['group']}  →  {out['node'] or '<未读>'}")
     fam = f"（{out['family']}）" if out.get("family") else ""
     print(f"真实出口 : {out['egress_ip']}{fam}  {out['loc']}/{out['colo']}")
+    print(f"48h 出口 : {eh_summary['unique_ips']} 个唯一 IP · {eh_summary['drift_count']} 次漂移")
+    if collision:
+        print(f"⚠️ 清理后撞旧 IP 告警 (post_reset_ip_collision)：{reset_snap.get('message') or '请更换住宅节点'}")
     print(f"{mark} 判定     : {'住宅专线，可以走' if out['ok'] else '不可用'}"
           + (f"  （{out['age_sec']}s 前核验）" if out['age_sec'] is not None else ""))
     for r in out["reasons"]:
@@ -1721,11 +1755,18 @@ def collect_checks(cfg):
 
     # 4 住宅出口
     st = verify(cfg)
-    if st.get("ok"):
+    collision = bool(st.get("post_reset_ip_collision"))
+    if st.get("ok") and not collision:
         add("egress", "住宅出口实时核验", "ok",
             f"{mask(st.get('ip',''))} {st.get('loc','')}/{st.get('colo','')} · {st.get('node','')}")
+    elif st.get("ok") and collision:
+        add("egress", "住宅出口实时核验", "warn",
+            f"清理后撞旧 IP（post_reset_ip_collision）：{mask(st.get('ip',''))} {st.get('loc','')}/{st.get('colo','')} · 请更换住宅节点")
     else:
-        add("egress", "住宅出口实时核验", "fail", "；".join(st.get("reasons") or ["未通过"]))
+        detail = "；".join(st.get("reasons") or ["未通过"])
+        if collision:
+            detail += "；且命中清理后撞旧 IP 告警（post_reset_ip_collision）"
+        add("egress", "住宅出口实时核验", "fail", detail)
 
     # 5 Stripe 收银台链路
     try:
@@ -1786,11 +1827,12 @@ def collect_checks(cfg):
         add("cli_takeover", "CLI + IDE 沙盒接管", "off",
             "未接管（守护未启动；点「启动守护」才会接管 claude 命令）")
 
-    return {"ts": int(time.time()), "items": items}
+    return {"ts": int(time.time()), "items": items, "_live_ip": st.get("ip", "")}
 
 
 def cmd_checks(cfg, as_json=False, cached=False):
     data = None
+    live_ip = ""
     if cached and os.path.exists(CHECK_CACHE_PATH):
         try:
             obj = _json_object(CHECK_CACHE_PATH)
@@ -1804,12 +1846,29 @@ def cmd_checks(cfg, as_json=False, cached=False):
     if data is None:
         try:
             data = collect_checks(cfg)
+            live_ip = str(data.pop("_live_ip", "") or "")
             data["version"] = 3
             _ensure_private_dir(GUARD_DIR)
             write_json(CHECK_CACHE_PATH, data, mode=0o600)
         except Exception as e:
             data = {"ts": int(time.time()), "items": [{"key": "checks", "title": "安全核验",
                     "state": "fail", "detail": str(e)}]}
+    try:
+        st_ip = live_ip or (read_state() or {}).get("ip", "")
+        eh = exit_history.get_summary(STATE_DIR, current_ip=st_ip)
+    except OSError:
+        eh = {"window_hours": 48, "unique_ips": 0, "drift_count": 0, "locs": [],
+              "snapshot": {"active_snapshot": False, "post_reset_ip_collision": False},
+              "post_reset_ip_collision": False}
+    collision = bool(eh.get("post_reset_ip_collision"))
+    data["exit_history"] = eh
+    data["reset_snapshot"] = eh.get("snapshot")
+    data["post_reset_ip_collision"] = collision
+    if collision:
+        for it in data.get("items") or ():
+            if it.get("key") == "egress" and it.get("state") == "ok":
+                it["state"] = "warn"
+                it["detail"] = f"清理后撞旧 IP（post_reset_ip_collision）：{it.get('detail', '')} · 请更换住宅节点"
     passed = bool(data["items"]) and all(i["state"] in ("ok", "na", "off") for i in data["items"])
     if as_json:
         print(json.dumps(data, ensure_ascii=False, indent=2))
@@ -1820,6 +1879,8 @@ def cmd_checks(cfg, as_json=False, cached=False):
     for it in data["items"]:
         print(f"{icon.get(it['state'], '?')} {it['title']}")
         print(f"    {it['detail']}")
+    if collision:
+        print("⚠ 清理后撞旧 IP 告警（post_reset_ip_collision）：请更换住宅节点后再使用 Claude")
     return 0 if passed else 1
 
 
@@ -2272,19 +2333,22 @@ def cmd_guard(cfg, action, daemon_dir=None):
 # ── Claude 域名路由审计 ────────────────────────────────────────────────────
 # 期望值: core/cdn/verify → Claude 组；telemetry → REJECT
 CLAUDE_DOMAINS = [
-    # 核心
+    # 核心与官方生态（2026.12 核实版）
     ("claude.ai", "Core"), ("claude.com", "Core"), ("api.anthropic.com", "Core"),
     ("anthropic.com", "Core"), ("console.anthropic.com", "Core"),
     ("mcp.anthropic.com", "Core"), ("cdn.anthropic.com", "Core"),
     ("workbench.anthropic.com", "Core"), ("claudeusercontent.com", "Core"),
     ("claudemcpclient.com", "Core"), ("claudemcpcontent.com", "Core"),
-    ("anthropic.auth0.com", "Core"),
+    ("anthropic.auth0.com", "Core"), ("clau.de", "Core"),
+    ("claude.app", "Core"), ("claude.dev", "Core"), ("claude.site", "Core"),
     # CDN / 静态
     ("servd-anthropic-website.b-cdn.net", "CDN"), ("cdn.cloudflare.net", "CDN"),
     ("maps.googleapis.com", "CDN"), ("anthropic-com.ghost.io", "CDN"),
-    # 人机验证 / 客服（必须走住宅出口，不能拦）
+    # 人机验证 / KYC / 反欺诈 / 客服（必须走住宅出口，不能拦）
     ("withpersona.com", "Verify"), ("frompersona.com", "Verify"),
+    ("yoti.com", "Verify"), ("siftscience.com", "Verify"),
     ("intercom.io", "Verify"), ("intercomcdn.com", "Verify"),
+    ("intercomassets.com", "Verify"), ("intercom-messenger.com", "Verify"),
     # 监控 / 遥测（应被 REJECT）
     ("sentry.io", "Telemetry"), ("statsigapi.net", "Telemetry"),
     ("datadoghq.com", "Telemetry"), ("browser-intake-us5-datadoghq.com", "Telemetry"),
@@ -2817,60 +2881,103 @@ def cmd_autostart(cfg, on):
 
 
 def cmd_conf(cfg):
-    print(f"""# Claude 专属美国住宅 IP 防漏锁死分流（Shadowrocket / 小火箭）
-# 由 Alma 按本机实际节点名生成，替换 app 自带那份（app 的 regex 匹配不到我们的节点名）
-# 使用：小火箭导入本文件 → 首页「全局路由」选「配置 (Config)」
-#      设置 → IPv6 关闭；设置 → UDP → 转发 关闭
+    print(clash_override.render_shadowrocket_conf(), end="")
 
-[General]
-ipv6 = false
-bypass-system = true
-block-quic = all-proxy
-skip-proxy = 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 192.168.2.0/24, 192.168.111.0/24, localhost, *.local, captive.apple.com
-tun-excluded-routes = 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255/32
-dns-server = 223.5.5.5, 119.29.29.29
-fallback-dns-server = https://cloudflare-dns.com/dns-query
-hijack-dns = *:53
 
-[Proxy Group]
-# 只装美国住宅家宽节点：不含日常机场/日本家宽/DIRECT。节点缺失即为空组自动断流，绝不串 IP
-Claude住宅专线 = select, policy-regex-filter=(美国家宽|America.*家宽|COX|ATT|Frontier|T-Mobile)
+def cmd_override(cfg, fmt="yaml", group=None):
+    target_group = cfg.get("group", "Claude") if group is None else group
+    try:
+        res = clash_override.generate(target_group, fmt=fmt)
+    except ValueError as exc:
+        if fmt == "json":
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        else:
+            print(f"生成覆写失败：{exc}", file=sys.stderr)
+        return 1
+    if fmt == "json":
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(res["content"], end="")
+    return 0
 
-[Rule]
-# 1. 永久拦截 Claude 遥测与设备指纹上报
-DOMAIN-SUFFIX,sentry.io,REJECT
-DOMAIN-SUFFIX,ingest.sentry.io,REJECT
-DOMAIN-SUFFIX,statsig.com,REJECT
-DOMAIN-SUFFIX,statsigapi.net,REJECT
-DOMAIN-SUFFIX,segment.io,REJECT
-DOMAIN-SUFFIX,segment.com,REJECT
 
-# 2. 瞬时阻断 QUIC (UDP 443)
-AND,((PROTOCOL,UDP),(DEST-PORT,443)),REJECT-NO-DROP
+def cmd_reset_snapshot(cfg, action="create", reason="cli", as_json=False):
+    st = read_state() or {}
+    current_ip = st.get("ip", "") if isinstance(st, dict) else ""
+    if action == "create":
+        extras = [ip for ip in (current_ip, cfg.get("bound_ip", "")) if ip]
+        snap = exit_history.create_reset_snapshot(STATE_DIR, extra_ips=extras, reason=reason)
+        payload = {"ok": True, "action": "create", "snapshot": snap}
+        if as_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"已创建清理前出口 IP 快照：共记录 {snap.get('ip_count', 0)} 个历史 IP")
+        return 0
+    if action == "clear":
+        res = exit_history.clear_reset_snapshot(STATE_DIR)
+        payload = {"ok": True, "action": "clear", "cleared": bool(res.get("cleared"))}
+        if as_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print("已清除清理前出口 IP 快照" if res.get("cleared") else "当前没有待清除的清理前快照")
+        return 0
+    summary = exit_history.get_summary(STATE_DIR, current_ip=current_ip)
+    payload = {"ok": True, "action": "status", **summary}
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        snap = summary.get("snapshot") or {}
+        print(f"48h 唯一 IP：{summary.get('unique_ips', 0)} · 漂移次数：{summary.get('drift_count', 0)}")
+        if snap.get("active_snapshot"):
+            print(f"清理前快照：已激活（{snap.get('snapshot_ip_count', 0)} 个 IP）")
+        else:
+            print("清理前快照：未激活")
+        if summary.get("post_reset_ip_collision"):
+            print("⚠️ 命中清理后撞旧 IP 告警（post_reset_ip_collision）")
+    return 0
 
-# 3. Claude / Anthropic / Stripe 100% 锁到住宅专线
-DOMAIN-SUFFIX,claude.ai,Claude住宅专线
-DOMAIN-SUFFIX,claude.com,Claude住宅专线
-DOMAIN-SUFFIX,clau.de,Claude住宅专线
-DOMAIN-SUFFIX,anthropic.com,Claude住宅专线
-DOMAIN-SUFFIX,claudeusercontent.com,Claude住宅专线
-DOMAIN-SUFFIX,stripe.com,Claude住宅专线
-DOMAIN-SUFFIX,stripe.network,Claude住宅专线
-DOMAIN-SUFFIX,stripecdn.com,Claude住宅专线
-DOMAIN-SUFFIX,intercom.io,Claude住宅专线
-DOMAIN-SUFFIX,intercomcdn.com,Claude住宅专线
-DOMAIN-SUFFIX,challenges.cloudflare.com,Claude住宅专线
-DOMAIN-SUFFIX,hcaptcha.com,Claude住宅专线
 
-# 4. 内网/国内直连，其余走首页当前节点
-IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
-IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
-IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
-IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
-IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
-GEOIP,CN,DIRECT
-FINAL,PROXY,dns-failed
-""")
+def cmd_probe(cfg, timeout=1.5, as_json=False):
+    import negative_probe
+    res = negative_probe.run_probes(timeout=timeout)
+    if as_json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    print("主动负向探测（绕过代理直连）")
+    print("-" * 46)
+    for item in res.get("items") or ():
+        print(f"[{item['label']}] {item['title']} ({item['elapsed_ms']} ms)")
+        print(f"    {item['detail']}")
+    return 0
+
+
+def cmd_report(cfg, as_json=False, project=None, profile="paranoid", cached_checks=False):
+    import diag_report
+    rep = diag_report.collect_report(
+        sys.modules[__name__], cfg, project=project, profile=profile, cached_checks=cached_checks
+    )
+    if as_json:
+        print(json.dumps(rep, ensure_ascii=False, indent=2))
+    else:
+        print(rep["markdown"], end="")
+    return 0
+
+
+def cmd_check_update(cfg, current=None, force=False, as_json=False):
+    import update_check
+    res = update_check.check_update(STATE_DIR, current or APP_VERSION, force=force)
+    if as_json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+    if not res.get("ok"):
+        print(f"检查更新失败：{res.get('error', '未知错误')}", file=sys.stderr)
+        return 1
+    if res.get("update_available"):
+        print(f"发现新版本：{res.get('latest_version')}（当前 v{res.get('current_version')}）")
+        print(f"Release 页面：{res.get('release_url')}")
+    else:
+        print(f"当前已是最新版本（v{res.get('current_version')}，最新 {res.get('latest_version')}）")
+    return 0
 
 
 def discover_setup(cfg, secret):
@@ -3037,6 +3144,31 @@ def main():
     evidence.add_argument("--project", help="检查指定项目；默认使用已存在的 ~/ClaudeWorkspace")
     evidence.add_argument("--profile", choices=("paranoid", "strict", "daily", "off"), default="paranoid")
     evidence.add_argument("--json", action="store_true")
+    override_p = sub.add_parser("override", help="生成 Mihomo / Clash 防分裂覆写规则（YAML / JS / JSON）")
+    override_p.add_argument("--format", choices=["yaml", "js", "json"], default="yaml")
+    override_p.add_argument("--group", default=None, help="目标策略组名（默认读取当前配置策略组）")
+
+    snap_p = sub.add_parser("reset-snapshot", help="管理数据清理前出口 IP 快照与 48h 历史")
+    snap_p.add_argument("action", nargs="?", choices=["create", "status", "clear"], default="create")
+    snap_p.add_argument("--reason", default="cli")
+    snap_p.add_argument("--json", action="store_true")
+
+    probe_p = sub.add_parser("probe", help="执行主动负向探测（直连 UDP/53 DNS、STUN、IPv6）")
+    probe_p.add_argument("--timeout", type=float, default=1.5)
+    probe_p.add_argument("--json", action="store_true")
+
+    report_p = sub.add_parser("report", help="导出脱敏 Markdown / JSON 综合诊断报告")
+    report_p.add_argument("--markdown", action="store_true")
+    report_p.add_argument("--json", action="store_true")
+    report_p.add_argument("--project", default=None)
+    report_p.add_argument("--profile", choices=("paranoid", "strict", "daily", "off"), default="paranoid")
+    report_p.add_argument("--cached-checks", action="store_true")
+
+    upd_p = sub.add_parser("check-update", help="只读检查 GitHub Release 最新版本（6h 缓存）")
+    upd_p.add_argument("--current", default=None)
+    upd_p.add_argument("--force", action="store_true")
+    upd_p.add_argument("--json", action="store_true")
+
     for name in ("status", "verify", "up", "down", "repair", "conf", "run", "autostart",
                  "open-desktop", "sandbox", "sandbox-test", "checks", "nodes", "switch",
                  "bind", "guard", "routes", "_serve"):
@@ -3152,6 +3284,16 @@ def main():
                           start=getattr(a, "start", False), reset=getattr(a, "reset", False))
     if a.cmd == "conf":
         return cmd_conf(cfg)
+    if a.cmd == "override":
+        return cmd_override(cfg, fmt=a.format, group=a.group)
+    if a.cmd == "reset-snapshot":
+        return cmd_reset_snapshot(cfg, action=a.action, reason=a.reason, as_json=a.json)
+    if a.cmd == "probe":
+        return cmd_probe(cfg, timeout=a.timeout, as_json=a.json)
+    if a.cmd == "report":
+        return cmd_report(cfg, as_json=a.json, project=a.project, profile=a.profile, cached_checks=a.cached_checks)
+    if a.cmd == "check-update":
+        return cmd_check_update(cfg, current=a.current, force=a.force, as_json=a.json)
     if a.cmd == "run":
         argv = _strip_leading_dashdash(a.argv)
         if not argv:
@@ -3160,11 +3302,23 @@ def main():
         return cmd_run(cfg, argv)
     if a.cmd == "verify":
         result = verify(cfg, all_hosts=True)
-        result["egress_ip"] = mask(result.pop("ip", ""))
+        raw_ip = result.pop("ip", "")
+        result["egress_ip"] = mask(raw_ip)
+        try:
+            eh = exit_history.get_summary(STATE_DIR, current_ip=raw_ip)
+            result["exit_history"] = eh
+            result.setdefault("reset_snapshot", eh.get("snapshot"))
+            result["post_reset_ip_collision"] = bool(
+                result.get("post_reset_ip_collision") or eh.get("post_reset_ip_collision")
+            )
+        except OSError:
+            result.setdefault("post_reset_ip_collision", False)
         if a.json:
             print(json.dumps(result, ensure_ascii=False))
         else:
             print("出口核验通过" if result["ok"] else "；".join(result["reasons"]))
+            if result.get("post_reset_ip_collision"):
+                print("⚠️ 清理后撞旧 IP 告警（post_reset_ip_collision）：请更换住宅节点后再使用 Claude")
         return 0 if result["ok"] else 1
     return cmd_status(cfg, as_json=getattr(a, "json", False))
 

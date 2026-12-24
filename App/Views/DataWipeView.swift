@@ -3,6 +3,7 @@ import SwiftUI
 struct DataWipeView: View {
     @ObservedObject var store: ChannelStore
     @State private var confirmWipe: String?
+    @State private var confirmPermanentWipe: String?
 
     private struct WipeSpec: Identifiable {
         let id: String
@@ -19,7 +20,7 @@ struct DataWipeView: View {
             icon: "safari.fill",
             tint: Brand.orange,
             title: "网页安全版数据",
-            desc: "直接清空隔离 Chrome Profile 内的全部 Cookie、本地存储与登录态，不留任何备份文件。",
+            desc: "将隔离 Chrome Profile 内的 Cookie、本地存储与登录态移至系统废纸篓（清空废纸篓前可反悔）。",
             pathsSummary: "~/.local/share/claude-channel/claude-web-profile"
         ),
         WipeSpec(
@@ -27,7 +28,7 @@ struct DataWipeView: View {
             icon: "macwindow.badge.plus",
             tint: Brand.red,
             title: "桌面端数据与设备指纹",
-            desc: "彻底抹除桌面端登录态、WebKit 缓存、偏好设置、日志与 Statsig 指纹残留。",
+            desc: "将桌面端登录态、WebKit 缓存、偏好设置、日志与 Statsig 指纹残留移至系统废纸篓。",
             pathsSummary: "Application Support/Claude · Caches · WebKit · Preferences · ~/.claude/statsig"
         ),
         WipeSpec(
@@ -35,7 +36,7 @@ struct DataWipeView: View {
             icon: "sparkles.rectangle.stack",
             tint: Brand.blue,
             title: "运行缓存与遥测残留",
-            desc: "清理 ShipIt 更新缓存与 Claude 临时下载目录，释放磁盘空间。",
+            desc: "将 ShipIt 更新缓存与 Claude 临时下载目录移至系统废纸篓，释放磁盘空间。",
             pathsSummary: "Caches/ShipIt · ~/.claude/downloads"
         ),
     ]
@@ -43,8 +44,10 @@ struct DataWipeView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
+                ExitStabilityCard(store: store)
+
                 HStack {
-                    Text("清理前会先扫描真实磁盘占用；删除不生成备份，请谨慎操作。")
+                    Text("默认移至 macOS 废纸篓（清空前可恢复）；每次清理前自动快照当前/48h 出口 IP，防止换号后撞旧 IP。")
                         .font(.system(size: 11.5))
                         .foregroundColor(.secondary)
                     Spacer()
@@ -77,9 +80,9 @@ struct DataWipeView: View {
                         ActionButton(
                             store: store,
                             actionId: "wipe_\(spec.id)",
-                            title: clean ? "无需清理" : "彻底重置",
-                            runningTitle: "清空中…",
-                            doneTitle: "已清空",
+                            title: clean ? "无需清理" : "移至废纸篓",
+                            runningTitle: "清理中…",
+                            doneTitle: "已清理",
                             icon: clean ? "checkmark" : "trash",
                             prominent: !clean,
                             tint: spec.tint,
@@ -96,23 +99,42 @@ struct DataWipeView: View {
         .onAppear {
             store.refreshWipeSizes()
         }
-        .confirmationDialog("确认彻底重置？（不会生成任何备份）", isPresented: Binding(
+        .confirmationDialog("选择清理方式（清理前将自动保存出口 IP 快照）", isPresented: Binding(
             get: { confirmWipe != nil },
             set: { if !$0 { confirmWipe = nil } }
         ), titleVisibility: .visible) {
-            Button("直接删除，不留任何备份", role: .destructive) {
+            Button("移至系统废纸篓（推荐，清空前可恢复）") {
                 if let k = confirmWipe {
-                    store.wipe(k)
+                    store.wipe(k, permanently: false)
                 }
                 confirmWipe = nil
+            }
+            Button("彻底删除（需再次确认，无法恢复）", role: .destructive) {
+                let k = confirmWipe
+                confirmWipe = nil
+                confirmPermanentWipe = k
             }
             Button("取消", role: .cancel) { confirmWipe = nil }
         } message: {
             Text(confirmWipe == "web"
-                 ? "将直接清空网页隔离 Profile 内的全部会话数据与 Cookie。"
+                 ? "将清理网页隔离 Profile 内的全部会话数据与 Cookie。推荐移至废纸篓以便反悔。"
                  : confirmWipe == "desktop"
-                 ? "将直接抹除 Claude 桌面端登录态、密钥、缓存与设备指纹。"
-                 : "将直接删除 ShipIt 更新缓存与临时下载残留。")
+                 ? "将清理 Claude 桌面端登录态、密钥、缓存与设备指纹。推荐移至废纸篓以便反悔。"
+                 : "将清理 ShipIt 更新缓存与临时下载残留。推荐移至废纸篓以便反悔。")
+        }
+        .confirmationDialog("二次确认：永久彻底删除？", isPresented: Binding(
+            get: { confirmPermanentWipe != nil },
+            set: { if !$0 { confirmPermanentWipe = nil } }
+        ), titleVisibility: .visible) {
+            Button("确认永久删除，不经过废纸篓", role: .destructive) {
+                if let k = confirmPermanentWipe {
+                    store.wipe(k, permanently: true)
+                }
+                confirmPermanentWipe = nil
+            }
+            Button("取消", role: .cancel) { confirmPermanentWipe = nil }
+        } message: {
+            Text("该操作将直接从磁盘抹除所选目录，无法从废纸篓恢复；清理前仍会自动写入出口 IP 快照。")
         }
     }
 }

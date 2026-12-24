@@ -4,6 +4,7 @@ enum SecuritySection: String, CaseIterable {
     case policy = "规则与目录"
     case clients = "客户端连接"
     case components = "组件版本"
+    case probes = "负向探测"
     case checks = "七项核验"
 }
 
@@ -88,7 +89,7 @@ struct ProtectionEvidenceView: View {
                         EvidenceSection(title: "最近一次连接核验", rows: report.clients)
                     case .components:
                         EvidenceSection(title: "随包、已安装与运行中的组件", rows: report.components)
-                    case .checks:
+                    case .probes, .checks:
                         EmptyView()
                     }
                 }

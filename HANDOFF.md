@@ -1,9 +1,15 @@
-# 给 Alma 的发布交接 · Claude 专属通道 v3.32
+# 给 Alma 的发布交接 · Claude 专属通道 v3.40
 
-本机安装包路径为 `outputs/Claude专属通道-v3.32-mihomo.dmg`。Git 忽略 DMG 文件。对外分发的签名、公证和源码条件见下文。
+本机安装包路径为 `outputs/Claude专属通道-v3.40-mihomo.dmg`。Git 忽略 DMG 文件。对外分发的签名、公证和源码条件见下文。
 
 ## 发布内容
 
+- v3.40（构建号 340）：
+  - **2026.12 核实版分流、KYC 与遥测对齐**：`CLAUDE_DOMAINS` 由 27 项扩充至 35 项（新增 `yoti.com`、`siftscience.com`、`intercomassets.com`、`intercom-messenger.com` 与 `clau.de`、`claude.app`、`claude.dev`、`claude.site`）；小火箭模板（`cmd_conf`）补齐 `datadoghq.com`/`usefathom.com` 遥测 `REJECT`、官方生态域、KYC/反欺诈/客服域与 3 条 Anthropic 官方 IP 段（`no-resolve`，置于内网/CN 规则前）。严守红线，排除 `34.8.0.0/16` 与 `fcmtoken.googleapis.com`。
+  - **Mihomo / Clash 防分裂覆写生成器（`engine/clash_override.py`）**：新增 CLI `override [--format yaml|js|json] [--group <组名>]`，严格校验组名防 YAML/JS 注入与保留策略名，包含遥测 `REJECT`、QUIC `UDP/443 REJECT`、全量核实版锁组与 3 条官方 IP 段；在「接入向导」「节点换绑」和「规则监控」页提供一键复制入口。
+  - **出口 48h 历史与清理前 IP 快照碰撞告警（`engine/exit_history.py`）**：以 `0600` 持久化 48 小时出口 IP/地区滑窗，数据清理前（及 CLI `reset-snapshot`）自动写入 `pre_reset_exits.json`；`status` / `verify` / `checks` 检测 `post_reset_ip_collision`，界面顶部与各相关分栏展示 48h 稳定性与撞旧 IP 强告警，支持换节点后确认清除快照。
+  - **主动负向探测与脱敏 Markdown 诊断报告（`engine/negative_probe.py`、`engine/diag_report.py`）**：纯标准库 `socket` 并发探测直连 UDP/53 DNS（`1.1.1.1:53`）、20B RFC 5389 STUN 与公网 IPv6 可达性（超时 ≤1.8s，区分已阻断/存在暴露/未检测）；CLI `report [--markdown|--json]` 汇总 8 大维度并自动遮盖 IP 中段、路径用户名与密钥，在「安全自检」页一键复制。
+  - **废纸篓清理与轻量 GitHub Release 检查（`DataWipeView.swift`、`engine/update_check.py`）**：数据清理默认移至 macOS 系统废纸篓（清空前可反悔，保留二次确认彻底删除）；新增只读 GitHub Release 检查（6h 本地缓存，不自动静默安装）。
 - 对外版本以用户的 v3.30 为基线，小改动按 0.01 递增。
 - v3.32 最多等 8 秒让 Mihomo 完成拨号并登记连接。全量核验对关闭或到期仍无代理链的探测重试一次。连接仍须实际命中绑定策略组和节点后才能通过。
 - v3.3.2 在换绑失败后尝试恢复切换前的选择，并直列阻塞的域名。若仅 Stripe 未通过，需新版运行桥才能显式仅换绑 Claude；付款仍由逐连接核验约束。
@@ -20,6 +26,18 @@
 
 - 适用于 Apple Silicon Mac、macOS 13 及以上。需要 Python 3.9 或更新版本，应用支持 Homebrew、python.org 和已安装的 Apple 开发工具提供的解释器。
 - 构建清单只安装本项目的引擎、独立 Mihomo 守护、包装器、自检和五份沙盒规则。旧版 `_upstream_guard.py`、`original_ide.sb.tmpl`、参考探针和开发机工作台工具均不在清单内。
+
+### v3.40 本机验收
+
+- 构建号 340，DMG 文件为 `outputs/Claude专属通道-v3.40-mihomo.dmg`（SHA-256：`47be89160f5213063d76e75c9fe901965b3acc21da274ee2049227322f352dc2`）。142 项回归测试全部通过，DMG 完整性与只读挂载后应用严格签名校验（`codesign --verify --deep --strict`）均通过。
+- 在完全隔离的临时配置与状态目录中，从只读挂载包实测：
+  - `override --format yaml|js|json`（54 条规则，非法组名与保留名 `DIRECT` 拒绝）；
+  - `conf` 输出 2026.12 核实版小火箭模板（不含 `34.8.0.0/16` 与 `fcmtoken.googleapis.com`）；
+  - `probe --json` 并发实测耗时约 `0.57s`，准确区分 UDP/53、STUN、IPv6 的暴露与阻断态；
+  - `exit_history` + `reset-snapshot create/status/clear` 完整触发并解除 `post_reset_ip_collision`；
+  - `report --markdown` 输出全部 8 个章节并验证 IP 中段、路径用户名与令牌脱敏；
+  - `check-update --json` 只读拉取 GitHub Release 并验证二次请求命中 6 小时本地缓存；
+  - 原生二进制 `--selftest` 正常解码输出 7 项核验。
 
 ### v3.32 本机验收
 

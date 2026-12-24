@@ -224,6 +224,46 @@ struct SetupWizardView: View {
                     }
                 }
             }
+            if let result = verification, !result.ok {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("分流走错组？一键复制 Mihomo 防分裂覆写", systemImage: "wand.and.stars")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(Brand.accent)
+                    Text("已按策略组「\(request.group)」生成 2026.12 核实版规则（遥测 REJECT + QUIC 阻断 + Claude/Stripe/KYC 锁组 + 官方 IP 段）。粘贴到客户端覆写后重测，绝不自动改你的订阅。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 8) {
+                        ActionButton(
+                            store: store,
+                            actionId: "copy_override_yaml",
+                            title: "复制 YAML 覆写",
+                            runningTitle: "生成中…",
+                            doneTitle: "已复制 YAML",
+                            icon: "doc.on.doc",
+                            prominent: true,
+                            controlSize: .small
+                        ) {
+                            store.copyMihomoOverride(format: "yaml", group: request.group)
+                        }
+                        ActionButton(
+                            store: store,
+                            actionId: "copy_override_js",
+                            title: "复制 JS 覆写",
+                            runningTitle: "生成中…",
+                            doneTitle: "已复制 JS",
+                            icon: "chevron.left.forwardslash.chevron.right",
+                            controlSize: .small
+                        ) {
+                            store.copyMihomoOverride(format: "js", group: request.group)
+                        }
+                    }
+                }
+                .padding(11)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 9).fill(Brand.accent.opacity(0.08)))
+                .overlay(RoundedRectangle(cornerRadius: 9).stroke(Brand.accent.opacity(0.25)))
+            }
             if canSave {
                 Text("保存会启动或重启专属通道。IP 防漏守护可在启动中心单独开启。")
                     .font(.callout)

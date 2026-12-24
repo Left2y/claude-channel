@@ -24,6 +24,10 @@ struct LaunchCenterView: View {
                     lockBanner
                 }
 
+                if store.status?.exitHistory != nil || store.status?.resetSnapshot?.activeSnapshot == true {
+                    ExitStabilityCard(store: store)
+                }
+
                 // 卡片 1：网页安全版
                 PaneCard(
                     icon: "safari",

@@ -185,6 +185,9 @@ final class ChannelStore: ObservableObject {
     @Published var checks: [CheckItem] = []
     @Published var checksTs: Int?
     @Published private(set) var checksError: String?
+    @Published var probeReport: NegativeProbeReport?
+    @Published private(set) var probeError: String?
+    @Published var updateInfo: UpdateCheckResult?
     @Published var nodes: NodeList?
     @Published private(set) var bindingResult: NodeBindResult?
     @Published private(set) var bindingTarget: String?
@@ -543,6 +546,7 @@ final class ChannelStore: ObservableObject {
         refreshRoutes(trackDelta: false)
         if selectedTab == .rocket { refreshConf() }
         refreshWipeSizes()
+        checkUpdate(force: false)
     }
 
     private func tick5s() {
@@ -1095,11 +1099,15 @@ final class ChannelStore: ObservableObject {
         return sum
     }
 
-    func wipe(_ kind: String) {
+    func wipe(_ kind: String, permanently: Bool = false) {
         let actionId = "wipe_\(kind)"
         guard !activeActions.contains(actionId) else { return }
         activeActions.insert(actionId)
         DispatchQueue.global(qos: .userInitiated).async {
+            // 清理前自动记录 48h 出口与当前出口 IP 快照，用于清理后撞旧 IP 防护
+            let snapRes = self.call(["reset-snapshot", "create", "--reason", "wipe_\(kind)", "--json"])
+            let snapshotSaved = (snapRes.code == 0)
+
             let fm = FileManager.default
             var removed = 0
             var failures: [String] = []
@@ -1107,7 +1115,11 @@ final class ChannelStore: ObservableObject {
                 let path = NSString(string: raw).expandingTildeInPath
                 if fm.fileExists(atPath: path) {
                     do {
-                        try fm.removeItem(atPath: path)
+                        if permanently {
+                            try fm.removeItem(atPath: path)
+                        } else {
+                            try fm.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: nil)
+                        }
                         removed += 1
                     } catch {
                         failures.append("\(raw) · \(error.localizedDescription)")
@@ -1117,15 +1129,149 @@ final class ChannelStore: ObservableObject {
             DispatchQueue.main.async {
                 self.activeActions.remove(actionId)
                 self.refreshWipeSizes()
+                self.refreshStatus()
                 let title = kind == "web" ? "网页安全版数据"
                     : kind == "desktop" ? "桌面端数据与指纹" : "缓存与遥测残留"
+                let snapNote = snapshotSaved ? "；已自动保存清理前出口 IP 快照" : ""
                 guard failures.isEmpty else {
-                    self.showToast(.error, "已清除 \(removed) 个路径，部分项目未能删除", detail: failures.joined(separator: "\n"))
+                    self.showToast(.error, "已处理 \(removed) 个路径，部分项目未能清理", detail: failures.joined(separator: "\n"))
                     return
                 }
                 self.markDone(actionId)
-                self.showToast(.success, "已彻底清空\(title)",
-                               detail: "共清除 \(removed) 个路径，未保留备份")
+                if permanently {
+                    self.showToast(.success, "已彻底删除\(title)",
+                                   detail: "共永久删除 \(removed) 个路径\(snapNote)")
+                } else {
+                    self.showToast(.success, "已移至系统废纸篓：\(title)",
+                                   detail: "共移入 \(removed) 个路径（清空废纸篓前可恢复）\(snapNote)")
+                }
+            }
+        }
+    }
+
+    // MARK: - v3.4 覆写规则、出口快照、负向探测、脱敏报告与更新检查
+
+    func copyMihomoOverride(format: String, group: String? = nil) {
+        let targetGroup = (group?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? status?.group ?? nodes?.group ?? "Claude"
+        let actionId = "copy_override_\(format)"
+        guard !isRunning(actionId) else { return }
+        activeActions.insert(actionId)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let r = self.call(["override", "--format", "json", "--group", targetGroup])
+            let resp = self.decode(r.text, OverrideResponse.self, label: "OverrideResponse")
+            DispatchQueue.main.async {
+                self.activeActions.remove(actionId)
+                if r.code == 0, let resp, resp.ok {
+                    let payload = (format == "js" ? resp.js : resp.yaml) ?? resp.content ?? ""
+                    if !payload.isEmpty && self.copyToPasteboard(
+                        payload,
+                        toastTitle: "已复制 Mihomo \(format.uppercased()) 防分裂覆写",
+                        detail: "策略组「\(resp.group ?? targetGroup)」· 共 \(resp.ruleCount ?? 0) 条规则"
+                    ) {
+                        self.markDone(actionId)
+                    }
+                } else {
+                    let msg = resp?.error ?? String(r.text.prefix(180))
+                    self.showToast(.error, "生成覆写规则失败", detail: msg)
+                }
+            }
+        }
+    }
+
+    func clearResetSnapshot() {
+        runAction(
+            id: "clear_reset_snapshot",
+            args: ["reset-snapshot", "clear", "--json"],
+            okText: "已清除清理前出口 IP 快照",
+            refreshChecksAfter: true
+        )
+    }
+
+    func refreshNegativeProbes(userInitiated: Bool = false) {
+        let actionId = "probes_refresh"
+        guard !isRunning(actionId) else { return }
+        activeActions.insert(actionId)
+        probeError = nil
+        DispatchQueue.global(qos: .userInitiated).async {
+            let r = self.call(["probe", "--json"])
+            let rep = self.decode(r.text, NegativeProbeReport.self, label: "NegativeProbeReport")
+            DispatchQueue.main.async {
+                self.activeActions.remove(actionId)
+                if let rep, rep.ok {
+                    self.probeReport = rep
+                    self.probeError = nil
+                    if userInitiated {
+                        self.markDone(actionId)
+                        let exposed = rep.summary?["exposed"] ?? rep.items.filter { $0.exposure == "exposed" }.count
+                        let blocked = rep.summary?["blocked"] ?? rep.items.filter { $0.exposure == "blocked" }.count
+                        self.showToast(
+                            exposed > 0 ? .warning : .success,
+                            exposed > 0 ? "主动负向探测完成：发现 \(exposed) 项暴露" : "主动负向探测完成：\(blocked) 项已阻断"
+                        )
+                    }
+                } else {
+                    let detail = String(r.text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(180))
+                    self.probeError = detail.isEmpty ? "主动负向探测失败（退出码 \(r.code)）" : detail
+                    if userInitiated {
+                        self.showToast(.error, "主动负向探测失败", detail: self.probeError)
+                    }
+                }
+            }
+        }
+    }
+
+    func copyDiagnosticReport(profile: String = "paranoid") {
+        let actionId = "copy_diag_report"
+        guard !isRunning(actionId) else { return }
+        activeActions.insert(actionId)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let r = self.call(["report", "--markdown", "--profile", profile])
+            DispatchQueue.main.async {
+                self.activeActions.remove(actionId)
+                let md = r.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if r.code == 0, !md.isEmpty {
+                    if self.copyToPasteboard(r.text, toastTitle: "已复制脱敏 Markdown 诊断报告",
+                                             detail: "已自动遮盖 IP 中段、路径用户名与密钥，可直接粘贴复盘或提交 Issue") {
+                        self.markDone(actionId)
+                    }
+                } else {
+                    self.showToast(.error, "导出诊断报告失败", detail: md.isEmpty ? "退出码 \(r.code)" : String(md.prefix(180)))
+                }
+            }
+        }
+    }
+
+    func checkUpdate(force: Bool = false) {
+        let actionId = "check_update"
+        if force {
+            guard !isRunning(actionId) else { return }
+            activeActions.insert(actionId)
+        }
+        let current = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "3.40"
+        var args = ["check-update", "--json", "--current", current]
+        if force { args.append("--force") }
+        DispatchQueue.global(qos: .utility).async {
+            let r = self.call(args)
+            let info = self.decode(r.text, UpdateCheckResult.self, label: "UpdateCheckResult")
+            DispatchQueue.main.async {
+                if force { self.activeActions.remove(actionId) }
+                if let info {
+                    self.updateInfo = info
+                }
+                if force {
+                    if let info, info.ok {
+                        self.markDone(actionId)
+                        if info.updateAvailable, let latest = info.latestVersion {
+                            self.showToast(.info, "发现新版本 \(latest)", detail: "点击查看更新说明与 Release 页面")
+                        } else {
+                            self.showToast(.success, "当前已是最新版本（v\(current)）")
+                        }
+                    } else {
+                        let detail = info?.error ?? String(r.text.prefix(160))
+                        self.showToast(.warning, "检查更新失败", detail: detail.isEmpty ? "请检查网络连接" : detail)
+                    }
+                }
             }
         }
     }

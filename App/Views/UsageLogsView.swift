@@ -53,6 +53,8 @@ struct UsageLogsView: View {
                     }
                 }
 
+                updateCard
+
                 // 双源实时日志控制台
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 10) {
@@ -118,6 +120,71 @@ struct UsageLogsView: View {
         }
         .onAppear {
             store.loadLogs()
+            if store.updateInfo == nil {
+                store.checkUpdate(force: false)
+            }
+        }
+    }
+
+    private var updateCard: some View {
+        let info = store.updateInfo
+        let hasUpdate = info?.updateAvailable == true
+        let badge: (String, Color) = {
+            if hasUpdate, let latest = info?.latestVersion { return ("新版本 \(latest)", Brand.blue) }
+            if info?.ok == true { return ("已是最新", Brand.green) }
+            return (appVersionLabel ?? "v3.40", .secondary)
+        }()
+        let releaseURL: URL? = {
+            guard let raw = info?.releaseUrl,
+                  raw.hasPrefix("https://github.com/Left2y/claude-channel/"),
+                  let url = URL(string: raw) else {
+                return URL(string: "https://github.com/Left2y/claude-channel/releases/latest")
+            }
+            return url
+        }()
+        let checkedDesc: String = {
+            if let info {
+                if !info.ok {
+                    return "最近检查失败：\(info.error ?? "网络不可达")（只读检查，6 小时本地节流）"
+                }
+                let latest = info.latestVersion ?? "—"
+                let cacheTag = info.cached == true ? " · 6h 缓存" : ""
+                let note = (info.releaseNotes ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let summary = note.isEmpty ? "" : "\n更新摘要：\(String(note.prefix(240)))"
+                return "当前 \(appVersionLabel ?? "v3.40") · GitHub 最新 \(latest)\(cacheTag)。仅展示发布说明与链接，不自动静默安装。\(summary)"
+            }
+            return "只读请求 GitHub Releases API（本地缓存 6 小时），仅展示最新版本说明与下载页面，不自动安装。"
+        }()
+
+        return PaneCard(
+            icon: "arrow.down.circle.fill",
+            iconTint: hasUpdate ? Brand.blue : Brand.green,
+            title: "GitHub Release 更新检查",
+            badge: badge,
+            desc: checkedDesc
+        ) {
+            if let url = releaseURL {
+                Link(destination: url) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.up.right.square").font(.system(size: 11))
+                        Text("打开 GitHub Release 页面").font(.system(size: 11.5, weight: .medium))
+                    }
+                }
+            }
+        } action: {
+            ActionButton(
+                store: store,
+                actionId: "check_update",
+                title: "检查更新",
+                runningTitle: "检查中…",
+                doneTitle: "已检查",
+                icon: "arrow.clockwise",
+                prominent: hasUpdate,
+                tint: Brand.blue,
+                controlSize: .small
+            ) {
+                store.checkUpdate(force: true)
+            }
         }
     }
 

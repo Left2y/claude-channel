@@ -204,3 +204,21 @@ LaunchAgent `app.alma.claude-channel-guard` 使用已探测的 Python 运行守�
 
 - 「切换并绑定」核验失败时尝试恢复 Mihomo 策略组切换前的选择，保留原绑定。检测到策略组已在外部变更时保留其当前选择。
 - 当 `claude.ai` 和 `api.anthropic.com` 均通过、只有 `js.stripe.com` 未通过时，可在已确认运行同版本桥的情况下显式选择「仅换绑 Claude」。该操作保留原付款分流规则与逐连接核验策略。走错组的请求仍会被拒绝。首次接入向导继续要求三个域名全部通过。
+
+## 15. v3.40 分流补全、覆写生成、出口记忆与主动探测
+
+- **2026.12 核实版分流、KYC 与遥测对齐**：
+  - `CLAUDE_DOMAINS` 由 27 项扩展至 **35 项**：补入 `clau.de`、`claude.app`、`claude.dev`、`claude.site`（Core）及 `yoti.com`、`siftscience.com`、`intercomassets.com`、`intercom-messenger.com`（Verify）。
+  - 小火箭模板（`cmd_conf`）与 Mihomo 覆写共享单一事实源（`engine/clash_override.py`）：遥测 `REJECT` 补齐 `datadoghq.com` / `usefathom.com`，住宅专线锁组补全官方生态、Stripe 全量域与 KYC/反欺诈/客服域，并在内网/CN 规则前追加 3 条 Anthropic 官方 `IP-CIDR`（`160.79.104.0/21`、`153.61.208.0/20`、`153.61.224.0/22`，带 `no-resolve`）。严格排除 `34.8.0.0/16` 与 `fcmtoken.googleapis.com`。
+- **Mihomo / Clash 防分裂覆写生成器（`engine/clash_override.py`）**：
+  - 提供 CLI `override [--format yaml|js|json] [--group <组名>]`，严格校验组名（拒绝控制字符、逗号、引号、YAML/JS 注入字符及 `DIRECT`/`REJECT` 等保留名），包含遥测 `REJECT`、核心/支付/验证域名 `UDP/443 (QUIC) REJECT`、全量核实版锁组规则与 3 条官方 IP 段。
+  - 在「接入向导」「节点换绑」和「规则监控」页提供一键复制 YAML / JS 覆写入口，保持只读生成、绝不修改用户订阅文件。
+- **出口 48h 历史与清理后撞旧 IP 告警（`engine/exit_history.py`）**：
+  - 以 `0600` 权限持久化 `~/.local/share/claude-channel/exit_history.json`（48 小时滑动窗口，仅记录出口 IP、时间戳、地区 `loc`，不存账号凭据），计算 48h 唯一 IP 数与漂移次数。
+  - 数据清理前（及 CLI `reset-snapshot create`）自动将历史与当前出口 IP 快照至 `pre_reset_exits.json`（`0600`）；`status`、`verify`、`checks` 均检测 `post_reset_ip_collision`，命中后在顶部/启动中心/节点换绑/数据清理醒目告警，支持更换节点后确认清除快照（`reset-snapshot clear`）。
+- **主动负向探测与脱敏 Markdown 诊断报告（`engine/negative_probe.py`、`engine/diag_report.py`）**：
+  - 纯标准库 `socket` 并发执行直连 UDP/53 RFC 1035 DNS 查询（`1.1.1.1:53`）、20 字节 RFC 5389 STUN Binding Request 与公网 IPv6 可达性探测（单探针超时 ≤ 1.8s），准确区分「已阻断 / 存在暴露 / 未检测」（CLI：`probe --json`）。
+  - CLI `report [--markdown|--json]` 聚合七项核验、主动负向探测、出口 48h 历史与碰撞状态、规则基线对比、客户端连接归属、35 域名路由审计、组件指纹与脱敏日志摘要（自动遮盖公网 IP 中段、路径用户名与密钥），并在「安全自检」页支持一键复制。
+- **废纸篓清理与轻量 Release 检查（`DataWipeView.swift`、`engine/update_check.py`）**：
+  - 数据清理默认使用 `FileManager.default.trashItem` 移至 macOS 系统废纸篓（清空前可恢复），同时保留明确二次确认的永久删除选项；清理前自动写入 `pre_reset_exits.json`。
+  - CLI `check-update [--force] [--json]` 与「使用指南」更新卡只读查询 `https://api.github.com/repos/Left2y/claude-channel/releases/latest`（本地 `0600` 缓存 6 小时），仅展示最新版本说明与 Release 链接，绝不自动静默安装。

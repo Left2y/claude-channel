@@ -17,7 +17,8 @@ from xml.parsers.expat import ExpatError
 
 # These Python modules are imported by the bridge and by the guard's copy of channel.
 # The guard additionally executes its own script. Profiles are compared separately.
-ENGINE_MODULES = ('channel.py', 'mihomo.py', 'project_permissions.py', 'client_evidence.py', 'runtime_evidence.py')
+ENGINE_MODULES = ('channel.py', 'mihomo.py', 'project_permissions.py', 'client_evidence.py',
+                  'runtime_evidence.py', 'clash_override.py', 'exit_history.py')
 GUARD_SCRIPT = 'claude_ip_guard.py'
 WRAPPER = 'claude_cli_sandbox.sh'
 BRIDGE_RECORD = 'bridge-runtime.json'

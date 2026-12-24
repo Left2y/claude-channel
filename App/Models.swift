@@ -124,7 +124,7 @@ enum AppTab: Int, CaseIterable, Identifiable {
         switch self {
         case .launch: return "住宅出口实时核验与沙盒双端安全启动"
         case .nodes: return "更换住宅节点后自动改绑唯一放行出口"
-        case .wipe: return "会话数据与设备指纹的直接抹除"
+        case .wipe: return "移至废纸篓清理会话与指纹，自动快照清理前出口"
         case .rocket: return "局域网扫码一键导入与住宅防漏分流"
         case .security: return "通道核验、客户端连接与沙盒权限"
         case .projectPermissions: return "按目录配置 Claude 沙盒权限并运行诊断"
@@ -182,6 +182,15 @@ struct ChannelStatus: Decodable {
     var watchRunning: Bool?
     var watchPid: Int?
     var desktopInstalled: Bool?
+    var exitHistory: ExitHistorySummary?
+    var resetSnapshot: ExitSnapshotStatus?
+    var postResetIpCollision: Bool?
+
+    var hasResetCollision: Bool {
+        postResetIpCollision == true
+            || resetSnapshot?.postResetIpCollision == true
+            || exitHistory?.postResetIpCollision == true
+    }
 
     var validatedTimezone: String? {
         guard tzValid == true, let tz, ChannelStore.isValidTimezone(tz) else { return nil }
@@ -373,6 +382,83 @@ struct RouteReport: Decodable {
     var rules: [RuleHitItem]?
     var categories: [CategoryHitItem]?
     var history: [HistoryBucket]?
+}
+
+// MARK: - v3.4 出口历史、负向探测、覆写规则与更新检查模型
+
+struct ExitSnapshotStatus: Decodable {
+    let activeSnapshot: Bool
+    let snapshotCreatedAt: Int?
+    let snapshotReason: String?
+    let snapshotIpCount: Int?
+    let snapshotIpsMasked: [String]?
+    let postResetIpCollision: Bool
+    let matchedIpMasked: String?
+    let message: String?
+}
+
+struct ExitHistoryRecord: Decodable, Identifiable {
+    let ipMasked: String
+    let ts: Int
+    let loc: String
+    var id: String { "\(ts)-\(ipMasked)-\(loc)" }
+}
+
+struct ExitHistorySummary: Decodable {
+    let windowHours: Int
+    let uniqueIps: Int
+    let driftCount: Int
+    let locs: [String]
+    let lastTs: Int?
+    let currentIpMasked: String?
+    let recent: [ExitHistoryRecord]?
+    let snapshot: ExitSnapshotStatus?
+    let postResetIpCollision: Bool?
+}
+
+struct NegativeProbeItem: Decodable, Identifiable {
+    let key: String
+    let title: String
+    let exposure: String
+    let state: String
+    let label: String
+    let detail: String
+    let elapsedMs: Int
+    let target: String?
+    var id: String { key }
+}
+
+struct NegativeProbeReport: Decodable {
+    let ok: Bool
+    let ts: Int
+    let timeoutSec: Double?
+    let summary: [String: Int]?
+    let items: [NegativeProbeItem]
+}
+
+struct UpdateCheckResult: Decodable {
+    let ok: Bool
+    let cached: Bool?
+    let checkedAt: Int?
+    let currentVersion: String?
+    let latestVersion: String?
+    let releaseName: String?
+    let releaseNotes: String?
+    let releaseUrl: String?
+    let publishedAt: String?
+    let updateAvailable: Bool
+    let error: String?
+}
+
+struct OverrideResponse: Decodable {
+    let ok: Bool
+    let group: String?
+    let format: String?
+    let ruleCount: Int?
+    let content: String?
+    let yaml: String?
+    let js: String?
+    let error: String?
 }
 
 // MARK: - 安全核验项默认文案

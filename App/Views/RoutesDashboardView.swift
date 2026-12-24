@@ -91,6 +91,7 @@ struct RoutesDashboardView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 controlBar
+                overrideBar
                 kpiRow
                 chartsRow
                 domainTableCard
@@ -176,6 +177,53 @@ struct RoutesDashboardView: View {
         .padding(.vertical, 9)
         .background(RoundedRectangle(cornerRadius: 10).fill(Brand.cardBg))
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(watching ? Brand.green.opacity(0.24) : Brand.cardBorder))
+    }
+
+    // MARK: 1.5 一键复制 Mihomo 防分裂覆写
+
+    private var overrideBar: some View {
+        let groupName = store.status?.group ?? store.nodes?.group ?? "Claude"
+        return HStack(spacing: 10) {
+            Image(systemName: "shield.checkered")
+                .font(.system(size: 13))
+                .foregroundColor(Brand.accent)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Mihomo / Clash 防分裂覆写（目标组：\(groupName)）")
+                    .font(.system(size: 11.5, weight: .semibold))
+                Text("含 2026.12 核实版遥测 REJECT、QUIC 阻断、官方/Stripe/KYC 锁组与 Anthropic 官方 IP 段（只读生成，不改订阅）")
+                    .font(.system(size: 10))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            ActionButton(
+                store: store,
+                actionId: "copy_override_yaml",
+                title: "复制 YAML 覆写",
+                runningTitle: "生成中…",
+                doneTitle: "已复制 YAML",
+                icon: "doc.on.doc",
+                prominent: badDomains > 0,
+                controlSize: .small
+            ) {
+                store.copyMihomoOverride(format: "yaml", group: groupName)
+            }
+            ActionButton(
+                store: store,
+                actionId: "copy_override_js",
+                title: "复制 JS 覆写",
+                runningTitle: "生成中…",
+                doneTitle: "已复制 JS",
+                icon: "chevron.left.forwardslash.chevron.right",
+                controlSize: .small
+            ) {
+                store.copyMihomoOverride(format: "js", group: groupName)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Brand.cardBg))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(badDomains > 0 ? Brand.orange.opacity(0.32) : Brand.cardBorder))
     }
 
     // MARK: 2. 四张 KPI 指标卡

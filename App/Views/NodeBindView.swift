@@ -84,6 +84,10 @@ struct NodeBindView: View {
                         .font(.callout).foregroundStyle(Brand.orange)
                 }
 
+                if store.status?.exitHistory != nil || store.status?.resetSnapshot?.activeSnapshot == true {
+                    ExitStabilityCard(store: store, showSwitchButton: false)
+                }
+
                 // 节点列表卡
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
@@ -210,6 +214,33 @@ struct NodeBindView: View {
                 Text(rollback == "restored" ? "已恢复切换前的节点。" : (rollback == "changed_elsewhere"
                      ? "策略组选择已在外部变更，请刷新节点列表。" : "未确认节点已恢复，请检查 Mihomo 策略组。"))
                     .font(.caption).foregroundStyle(.secondary)
+            }
+            if outcome.stripeWarning != nil || !outcome.ok {
+                HStack(spacing: 8) {
+                    ActionButton(
+                        store: store,
+                        actionId: "copy_override_yaml",
+                        title: "复制 Mihomo YAML 覆写",
+                        runningTitle: "生成中…",
+                        doneTitle: "已复制 YAML",
+                        icon: "doc.on.doc",
+                        controlSize: .small
+                    ) {
+                        store.copyMihomoOverride(format: "yaml", group: store.nodes?.group ?? store.status?.group)
+                    }
+                    ActionButton(
+                        store: store,
+                        actionId: "copy_override_js",
+                        title: "复制 Mihomo JS 覆写",
+                        runningTitle: "生成中…",
+                        doneTitle: "已复制 JS",
+                        icon: "chevron.left.forwardslash.chevron.right",
+                        controlSize: .small
+                    ) {
+                        store.copyMihomoOverride(format: "js", group: store.nodes?.group ?? store.status?.group)
+                    }
+                }
+                .padding(.top, 2)
             }
             if !outcome.ok, let target = store.bindingTarget {
                 if outcome.bridgeUpdateRequired == true {

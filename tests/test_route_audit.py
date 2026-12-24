@@ -35,3 +35,15 @@ class RouteAuditTest(unittest.TestCase):
             rule("DomainSuffix", "claude.ai", "Selected"),
         )
         self.assertEqual((row["status"], row["target"]), ("fail", "Daily"))
+
+    def test_v34_domain_inventory_and_redlines(self):
+        domains = dict(channel.CLAUDE_DOMAINS)
+        self.assertEqual(len(channel.CLAUDE_DOMAINS), 35)
+        for dom in ("clau.de", "claude.app", "claude.dev", "claude.site"):
+            self.assertEqual(domains.get(dom), "Core")
+        for dom in ("yoti.com", "siftscience.com", "intercomassets.com", "intercom-messenger.com"):
+            self.assertEqual(domains.get(dom), "Verify")
+        self.assertNotIn("fcmtoken.googleapis.com", domains)
+        self.assertNotIn("34.8.0.0/16", domains)
+        for tel in ("sentry.io", "statsigapi.net", "datadoghq.com", "cdn.usefathom.com"):
+            self.assertEqual(domains.get(tel), "Telemetry")

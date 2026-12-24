@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 
 APP_NAME="Claude 专属通道"
 BUNDLE_ID="app.alma.claude-channel-1to1"
-VERSION="3.33"
+VERSION="3.40"
 umask 022
 BUILD="build"
 DMG_NAME="Claude专属通道-v${VERSION}-mihomo.dmg"
@@ -46,7 +46,7 @@ iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 
 echo "==> 4/6 资源（引擎 + 沙盒 + 守护）"
 install -m 755 engine/channel.py "$RES/"
-install -m 644 engine/{mihomo,project_permissions,doctor,client_evidence,policy_evidence,runtime_evidence}.py "$RES/"
+install -m 644 engine/{mihomo,project_permissions,doctor,client_evidence,policy_evidence,runtime_evidence,clash_override,exit_history,negative_probe,diag_report,update_check}.py "$RES/"
 install -m 644 engine/profiles/claude_{daily,strict,paranoid}.sb "$RES/profiles/"
 install -m 755 engine/profiles/selftest.py "$RES/profiles/"
 install -m 755 daemon/{claude_cli_sandbox.sh,claude_ip_guard.py} "$RES/daemon/"
@@ -65,7 +65,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
-  <key>CFBundleVersion</key><string>335</string>
+  <key>CFBundleVersion</key><string>340</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
   <key>NSHighResolutionCapable</key><true/>
@@ -104,7 +104,9 @@ Clash Verge Rev 用户可在设置中启用「外部控制」，填入本机回�
 在「项目权限」选择项目，可授予外置 Git 元数据只读访问、Ego Lite、登录钥匙串写入和固定 TCP 回环端口。
 保存或撤销后，重新启动受守护沙盒保护的 Claude Code / IDE 进程以应用权限。
 「运行诊断」可核对项目权限和 Claude、Anthropic、Stripe 的实际代理链。
-「安全自检」可查看客户端连接记录、组件版本以及工作区沙盒的实际目录权限。
+「安全自检」可查看客户端连接记录、组件版本、工作区沙盒权限、主动负向探测（UDP/53 DNS、STUN、IPv6），并一键复制脱敏 Markdown 诊断报告。
+「接入向导 / 规则监控」支持一键复制 Mihomo 防分裂覆写（YAML / JS），审计 35 个 Claude / KYC / 遥测域名。
+「数据清理」默认移至系统废纸篓，并在清理前自动记录出口 IP 快照，防范清理后撞旧 IP。
 TXT
 CANDIDATE="$WORK/$DMG_NAME"
 hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE" -format UDZO -quiet "$CANDIDATE"

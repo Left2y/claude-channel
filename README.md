@@ -11,13 +11,13 @@
 
 <p align="center">
   <a href="https://github.com/Left2y/claude-channel/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v3.33%20(Build%20335)-059669?style=flat-square" alt="Latest Release v3.33" />
+    <img src="https://img.shields.io/badge/Release-v3.40%20(Build%20340)-059669?style=flat-square" alt="Latest Release v3.40" />
   </a>
   <img src="https://img.shields.io/badge/macOS-13.0%2B%20(Ventura%2B)-111827?style=flat-square&logo=apple" alt="macOS 13.0+" />
   <img src="https://img.shields.io/badge/Arch-Apple%20Silicon%20(arm64)-0F766E?style=flat-square" alt="Apple Silicon arm64" />
   <img src="https://img.shields.io/badge/Python-3.9%2B%20(仅标准库)-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.9+, standard library only" />
   <img src="https://img.shields.io/badge/Core-Clash%20Party%20%7C%20Verge%20Rev%20%7C%20Mihomo-2563EB?style=flat-square" alt="Mihomo Core" />
-  <img src="https://img.shields.io/badge/Tests-92%20Passed-16A34A?style=flat-square" alt="92 Unit Tests" />
+  <img src="https://img.shields.io/badge/Tests-142%20Passed-16A34A?style=flat-square" alt="142 Unit Tests" />
   <img src="https://img.shields.io/badge/License-MIT-yellow?style=flat-square" alt="MIT License" />
 </p>
 
@@ -120,14 +120,14 @@ flowchart LR
 
 | 分栏 | 能做什么 |
 | :--- | :--- |
-| **启动中心** | 启停专属通道与 IP 防漏守护；一键打开 **Claude Code 终端**、**Claude 桌面安全版**（`claude_desktop.sb`）与 **Claude 网页安全版**（独立 Chrome 配置）；选择 Claude Code 的四档沙盒（关闭 / 零打扰 / 通道锁定 / 全量隔离） |
-| **节点换绑** | 读取策略组内节点与延迟，一键切换并改绑；换绑核验失败自动回滚到原节点。若只有 `js.stripe.com` 走了别的组，可以显式「仅换绑 Claude」，付款链路依然被逐连接核验拦截 |
-| **数据清理** | 统计并清掉网页安全版隔离目录、Claude Desktop 应用数据与指纹缓存、ShipIt 更新残留等 |
-| **手机小火箭** | 按本机真实策略组生成防漏用的 Shadowrocket `.conf`（遥测 `REJECT`、阻断 UDP 443、住宅节点正则）；可开一个局域网临时 HTTP 服务供 iPhone 扫码导入，离开页面即销毁监听 |
-| **安全自检** | 七项穿透核验（桌面/IDE/更新器沙盒、出口、Stripe、遥测、CLI 接管）、目录读写基线对比、客户端连接归属证据（代码签名 + 进程套接字）、运行组件指纹 |
+| **启动中心** | 启停专属通道与 IP 防漏守护；展示 48h 出口稳定性与清理后撞旧 IP 告警；一键打开 **Claude Code 终端**、**Claude 桌面安全版**（`claude_desktop.sb`）与 **Claude 网页安全版**（独立 Chrome 配置）；选择 Claude Code 的四档沙盒（关闭 / 零打扰 / 通道锁定 / 全量隔离） |
+| **节点换绑** | 读取策略组内节点与延迟，一键切换并改绑；换绑核验失败自动回滚到原节点并可一键复制 Mihomo 防分裂覆写；展示 48h 出口漂移与清理前快照状态 |
+| **数据清理** | 统计并将网页安全版隔离目录、Claude Desktop 应用数据与指纹缓存、ShipIt 更新残留**默认移至系统废纸篓**（清空前可反悔，保留二次确认彻底删除）；清理前自动快照出口 IP，防范清理后撞旧 IP |
+| **手机小火箭** | 按 2026.12 核实版规则生成防漏用 Shadowrocket `.conf`（含遥测 `REJECT`、QUIC 阻断、官方生态/Stripe/KYC 锁组与 Anthropic 官方 IP 段）；支持局域网临时 HTTP 扫码导入，离开页面即销毁监听 |
+| **安全自检** | 七项穿透核验、目录读写基线对比、客户端连接归属证据、运行组件指纹、**主动负向探测**（直连 UDP/53 DNS、RFC 5389 STUN、公网 IPv6），支持**一键复制脱敏 Markdown 诊断报告** |
 | **项目权限** | 按项目目录细粒度放行：Git linked worktree 元数据、本机回环调试端口、登录钥匙串写入、Ego Lite；内置 `doctor` 实时诊断 |
-| **规则监控** | 每 5 秒采样 Mihomo 连接，审计 27 个 Claude / CDN / 人机验证 / 遥测域名的 HTTPS 路由；带近 5 分钟的双曲线流量图与域名热度表 |
-| **使用指南** | 换节点与防风控的操作要点，以及 `bridge.log` / `guard.log` 双源日志控制台 |
+| **规则监控** | 每 5 秒采样 Mihomo 连接，审计 **35 个** Claude / 生态 / KYC / 反欺诈 / 遥测域名的 HTTPS 路由；带近 5 分钟双曲线流量图、域名热度表，以及**一键复制 Mihomo 防分裂覆写（YAML / JS）** |
+| **使用指南** | 换节点与防风控操作要点、**GitHub Release 轻量更新检查**（6h 缓存，只读展示不自动安装），以及 `bridge.log` / `guard.log` 双源实时日志控制台 |
 
 ---
 
@@ -144,7 +144,7 @@ flowchart LR
 
 ### 下载
 
-从 [Releases](https://github.com/Left2y/claude-channel/releases/latest) 下载最新的 `ClaudeChannel-v3.33-build335-mihomo.dmg`（或 `.app.zip`），打开后把 **Claude 专属通道.app** 拖入 `/Applications`。
+从 [Releases](https://github.com/Left2y/claude-channel/releases/latest) 下载最新的 `Claude专属通道-v3.40-mihomo.dmg`（或对应 Release 附件），打开后把 **Claude 专属通道.app** 拖入 `/Applications`。
 
 > [!NOTE]
 > Release 使用本机 Hardened Runtime + Ad-hoc 签名（未做 Apple 公证）。首次打开若提示「无法验证开发者」或「已损坏」，清一次隔离属性即可：
@@ -152,30 +152,13 @@ flowchart LR
 > xattr -cr "/Applications/Claude 专属通道.app"
 > ```
 
-### 给 Mihomo 加几条前置规则（建议）
+### 给 Mihomo 加一套防分裂前置覆写规则（推荐）
 
-首次接入向导核验 `claude.ai`、`api.anthropic.com`、`js.stripe.com` 三个域名是否命中同一个策略组；安全自检会检查常见遥测域名是否已被 `REJECT`。如果订阅把 `stripe.com` 分去了别的组，可在订阅覆写的 `prepend`（前置规则）里加上：
+首次接入向导核验 `claude.ai`、`api.anthropic.com`、`js.stripe.com` 三个域名是否命中同一个策略组；安全自检会检查常见遥测域名是否已被 `REJECT`。你可以直接在 App 的「接入向导 / 规则监控」点**「复制 YAML 覆写」**或**「复制 JS 覆写」**，或通过 CLI 生成 2026.12 核实版规则（已内置遥测 `REJECT`、QUIC `UDP/443 REJECT`、官方生态 + Stripe + KYC/反欺诈锁组与 3 条 Anthropic 官方 IP 段，已排除 `34.8.0.0/16` 与 `fcmtoken.googleapis.com`）：
 
-```yaml
-prepend-rules:
-  # 1. 阻断遥测与指纹上报
-  - DOMAIN-SUFFIX,sentry.io,REJECT
-  - DOMAIN-SUFFIX,ingest.sentry.io,REJECT
-  - DOMAIN-SUFFIX,statsig.com,REJECT
-  - DOMAIN-SUFFIX,statsigapi.net,REJECT
-  - DOMAIN-SUFFIX,segment.io,REJECT
-  - DOMAIN-SUFFIX,segment.com,REJECT
-  - DOMAIN-SUFFIX,datadoghq.com,REJECT
-  - DOMAIN,browser-intake-us5-datadoghq.com,REJECT
-
-  # 2. Claude 核心与 Stripe 收银台锁到同一策略组（Claude 换成你的组名）
-  - DOMAIN,js.stripe.com,Claude
-  - DOMAIN-SUFFIX,claude.ai,Claude
-  - DOMAIN-SUFFIX,claude.com,Claude
-  - DOMAIN-SUFFIX,anthropic.com,Claude
-  - DOMAIN-SUFFIX,claudeusercontent.com,Claude
-  - DOMAIN-SUFFIX,claudemcpclient.com,Claude
-  - DOMAIN-SUFFIX,claudemcpcontent.com,Claude
+```bash
+python3 -B engine/channel.py override --format yaml --group Claude
+python3 -B engine/channel.py override --format js --group Claude
 ```
 
 ---
@@ -205,13 +188,18 @@ python3 -B engine/channel.py bind --switch "🇺🇸 美国家宽节点名" [--c
 python3 -B engine/channel.py switch "🇺🇸 美国家宽节点名"
 
 # 路由审计与流量监控
-python3 -B engine/channel.py routes [--json]        # 审计 27 个域名的 HTTPS 路由
+python3 -B engine/channel.py routes [--json]        # 审计 35 个域名的 HTTPS 路由
 python3 -B engine/channel.py routes --start | --stop
+python3 -B engine/channel.py override --format yaml|js|json [--group Claude]
 
-# 核验与证据
+# 核验、负向探测、出口快照与脱敏报告
 python3 -B engine/channel.py checks [--json] [--cached]
+python3 -B engine/channel.py probe [--json]         # 主动负向探测（UDP/53 DNS、STUN、IPv6）
+python3 -B engine/channel.py report --markdown      # 导出脱敏 Markdown 诊断报告
+python3 -B engine/channel.py reset-snapshot [create|status|clear] [--json]
 python3 -B engine/channel.py evidence --profile paranoid --project /path/to/repo
 python3 -B engine/channel.py doctor --project /path/to/repo
+python3 -B engine/channel.py check-update [--force] [--json]
 
 # 项目权限
 python3 -B engine/channel.py permissions list
@@ -261,6 +249,9 @@ python3 -B engine/channel.py sandbox-test strict      # 逐条验证规则
 ~/.local/share/claude-channel/
   state.json            # 最近一次核验结果
   status.json           # 原版契约：{unlocked, masked_outbound, updated_at}
+  exit_history.json     # 48h 出口 IP/地区历史（0600，不含账号凭据）
+  pre_reset_exits.json  # 数据清理前出口 IP 快照（0600，用于撞旧 IP 告警）
+  update_check.json     # GitHub Release 更新检查缓存（0600，6h TTL）
   channel_config.json   # 启动包装器用的参数快照
   lock.flag             # 存在 = 锁死状态
   bridge.log / guard.log
@@ -314,7 +305,7 @@ A：`paranoid` 档会拒绝写入 `~/.claude/settings.json`。换用 `strict` / 
 零第三方 Swift Package、零第三方 Python 包，只需要 macOS 原生 SDK 和 Python 3.9+：
 
 ```bash
-# 1. 运行 92 项回归测试
+# 1. 运行 142 项回归测试
 PYTHONPATH=engine /usr/bin/python3 -B -m unittest discover -s tests
 
 # 2. 本机 ad-hoc 构建 .app 与 DMG（输出到 build/ 和 outputs/）
@@ -322,8 +313,8 @@ bash build.sh
 
 # 3. 校验签名与镜像
 codesign --verify --deep --strict "build/Claude 专属通道.app"
-hdiutil verify "outputs/Claude专属通道-v3.33-mihomo.dmg"
-shasum -a 256 "outputs/Claude专属通道-v3.33-mihomo.dmg"
+hdiutil verify "outputs/Claude专属通道-v3.40-mihomo.dmg"
+shasum -a 256 "outputs/Claude专属通道-v3.40-mihomo.dmg"
 ```
 
 如需 Developer ID 签名并提交 Apple 公证：
@@ -356,9 +347,14 @@ bash build.sh
 │   ├── policy_evidence.py      # 生效规则 vs 基线的目录读写探测
 │   ├── client_evidence.py      # 客户端连接归属（codesign + 套接字）
 │   ├── runtime_evidence.py     # 运行组件指纹
+│   ├── clash_override.py       # 2026.12 核实版分流与 Mihomo YAML/JS 覆写生成
+│   ├── exit_history.py         # 48h 出口历史与清理前 IP 快照碰撞检测
+│   ├── negative_probe.py       # 主动负向探测（直连 UDP/53 DNS、STUN、IPv6）
+│   ├── diag_report.py          # 脱敏 Markdown 综合诊断报告聚合与导出
+│   ├── update_check.py         # GitHub Release 轻量只读更新检查（6h 缓存）
 │   └── profiles/               # daily / strict / paranoid Seatbelt 规则 + selftest
 ├── daemon/                     # LaunchAgent 守护与 CLI 包装器、Desktop/Updater 规则
-├── tests/                      # 92 项回归测试（unittest）
+├── tests/                      # 142 项回归测试（unittest）
 ├── tools/                      # 图标生成器（makeicon.swift）与本地辅助脚本
 ├── upstream-ref/               # 原版应用参考材料（仅历史对照，不参与构建）
 ├── build.sh                    # 编译、图标、签名/公证、DMG 打包
@@ -370,7 +366,7 @@ bash build.sh
 
 ## 版本与文档
 
-- 最新发布：[v3.33 (Build 335)](https://github.com/Left2y/claude-channel/releases/latest) — DMG、`.app.zip` 和 `SHA256SUMS.txt`
+- 最新发布：[v3.40 (Build 340)](https://github.com/Left2y/claude-channel/releases/latest) — DMG、`.app.zip` 和 `SHA256SUMS.txt`
 - 技术规格：[SPEC.md](./SPEC.md)
 - 逐版本验收记录：[HANDOFF.md](./HANDOFF.md)
 
@@ -384,4 +380,4 @@ bash build.sh
 
 ## English
 
-**Claude Channel** is a macOS (Apple Silicon) proxy gateway for Claude Code, Claude Desktop and web sessions. It sits on `127.0.0.1:10808`, binds to a single residential node in Clash Party / Clash Verge Rev / Mihomo, verifies every connection's real proxy chain before forwarding, re-checks `claude.ai/cdn-cgi/trace`, and fails closed when the node, mode or egress doesn't match. It ships with a SwiftUI control panel, per-project XNU Seatbelt sandbox profiles (daily / strict / paranoid), route auditing for 27 Claude-related domains, a connection-evidence checker, and a Shadowrocket config generator. No third-party dependencies; requires macOS 13+, Python 3.9+, and a running Mihomo core. README and UI are in Chinese.
+**Claude Channel** is a macOS (Apple Silicon) proxy gateway for Claude Code, Claude Desktop and web sessions. It sits on `127.0.0.1:10808`, binds to a single residential node in Clash Party / Clash Verge Rev / Mihomo, verifies every connection's real proxy chain before forwarding, re-checks `claude.ai/cdn-cgi/trace`, and fails closed when the node, mode or egress doesn't match. It ships with a SwiftUI control panel, per-project XNU Seatbelt sandbox profiles (daily / strict / paranoid), route auditing for 35 Claude/KYC/telemetry domains, one-click Mihomo YAML/JS anti-split override generation, 48-hour exit history with post-reset IP collision alerts, active negative probing (direct UDP/53 DNS, STUN, IPv6), redacted Markdown diagnostic reports, trash-based data cleanup, a Shadowrocket config generator, and a read-only GitHub Release update checker. No third-party dependencies; requires macOS 13+, Python 3.9+, and a running Mihomo core. README and UI are in Chinese.

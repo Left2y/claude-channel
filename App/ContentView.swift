@@ -40,6 +40,11 @@ struct ContentView: View {
                             .padding(.horizontal, 22)
                             .padding(.bottom, 10)
                     }
+                    if store.status?.hasResetCollision == true {
+                        PostResetCollisionTopBanner(store: store)
+                            .padding(.horizontal, 22)
+                            .padding(.bottom, 10)
+                    }
                     detailContent
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 }
@@ -203,8 +208,33 @@ struct ContentView: View {
             .help("点击复制本机通道代理环境变量")
 
             infoRow("时区", (store.status?.loc.flatMap { $0.isEmpty ? nil : $0 + " / " } ?? "") + tzShort)
+            if let eh = store.status?.exitHistory {
+                let colliding = store.status?.hasResetCollision == true
+                let text = colliding
+                    ? "撞旧 IP 告警"
+                    : "\(eh.uniqueIps) IP · \(eh.driftCount) 漂移"
+                infoRow("48h 出口", text,
+                        valueColor: colliding ? Brand.red : (eh.driftCount >= 3 ? Brand.orange : .secondary))
+            }
             infoRow("守护", guardUp ? "常驻接管中" : "未开启",
                     valueColor: guardUp ? Brand.green : .secondary)
+
+            if let upd = store.updateInfo, upd.updateAvailable, let latest = upd.latestVersion {
+                Button {
+                    store.selectedTab = .usage
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "arrow.down.circle.fill").font(.system(size: 10))
+                        Text("新版本 \(latest) 可用").font(.system(size: 10.5, weight: .semibold))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 3.5)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Brand.blue.opacity(0.14)))
+                    .foregroundColor(Brand.blue)
+                }
+                .buttonStyle(.plain)
+                .help("前往使用指南查看 Release 说明与下载链接")
+            }
 
             Button {
                 showingSetup = true

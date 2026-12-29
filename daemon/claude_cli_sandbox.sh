@@ -12,7 +12,7 @@ port_number() {
 
 valid_ide_port() {
   port_number "$1" || return 1
-  case "$1" in 1080|1081|1086|1087|2080|6152|6153|7890|7891|7897|8118|8888|9090|9097|10808|20170|20171) return 1 ;; esac
+  case "$1" in 108[0-9]|208[01]|615[23]|789[0-9]|8118|8888|9090|9097|1080[89]|2017[0-2]) return 1 ;; esac
   case ",$2," in *",$1,"*) return 1 ;; esac
 }
 
@@ -26,7 +26,7 @@ safe_project() {
   case "$HOME_DIR/" in "$1/"*) return 1 ;; esac
   case "$1/" in
     /|/Users/|/Volumes/|/Applications/*|/Library/*|/System/*|/etc/*|/dev/*|/usr/*|/bin/*|/sbin/*|/opt/*) return 1 ;;
-    "$HOME_DIR/Applications/"*|"$HOME_DIR/Desktop/"*|"$HOME_DIR/Library/"*|"$HOME_DIR/Movies/"*|"$HOME_DIR/Music/"*|"$HOME_DIR/Pictures/"*|"$HOME_DIR/.ssh/"*|"$HOME_DIR/.gnupg/"*|"$HOME_DIR/.aws/"*|"$HOME_DIR/.config/"*|"$HOME_DIR/.local/"*|"$HOME_DIR/.kube/"*|"$HOME_DIR/.docker/"*|"$HOME_DIR/.claude/"*) return 1 ;;
+    "$HOME_DIR/Applications/"*|"$HOME_DIR/Desktop/"|"$HOME_DIR/Library/"*|"$HOME_DIR/Movies/"|"$HOME_DIR/Music/"|"$HOME_DIR/Pictures/"|"$HOME_DIR/.ssh/"*|"$HOME_DIR/.gnupg/"*|"$HOME_DIR/.aws/"*|"$HOME_DIR/.config/"*|"$HOME_DIR/.local/"*|"$HOME_DIR/.kube/"*|"$HOME_DIR/.docker/"*|"$HOME_DIR/.claude/"*) return 1 ;;
     "$HOME_DIR/"*) return 0 ;;
     /private/*|/tmp/*|/var/*) return 1 ;;
   esac
@@ -145,6 +145,7 @@ main() {
   LISTEN_HOST=$(json_field "$CFG_FILE" listen_host string) || fail '缺少通道监听地址'
   case "$LISTEN_HOST" in 127.0.0.1) authority=$LISTEN_HOST ;; ::1) authority='[::1]' ;; *) fail '监听地址无效' ;; esac
   LISTEN_PORT=$(json_field "$CFG_FILE" listen_port integer) && port_number "$LISTEN_PORT" || fail '通道端口无效'
+  SCREENSHOTS=$(json_field "$CFG_FILE" screenshots string) || SCREENSHOTS="$HOME_DIR/Desktop"
   RESERVED=$(json_field "$CFG_FILE" reserved_ports string) || fail '缺少受保护的端口列表'
   case "$RESERVED" in ''|*[!0-9,]*) fail '受保护的端口列表无效' ;; esac
   case ",$RESERVED," in *",$LISTEN_PORT,"*) ;; *) fail '通道配置未同步' ;; esac
@@ -203,6 +204,9 @@ main() {
   unset CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
   export DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 DISABLE_AUTOUPDATER=1 DO_NOT_TRACK=1 CLAUDE_CODE_ATTRIBUTION_HEADER=0
   [ ! -e "$GUARD_DIR/lock.flag" ] && [ ! -L "$GUARD_DIR/lock.flag" ] && fresh_status || fail '守护已锁定'
+  if [ -x "$GUARD_DIR/engine/tools/claude-pasteboard" ] && [ -x "$GUARD_DIR/engine/tools/osascript" ]; then
+    export PATH="$GUARD_DIR/engine/tools:$PATH"
+  fi
   if kernel_confined; then exec "$target" "$@"; fi
   export CLAUDE_XNU_SANDBOXED=1
   ext=$(/usr/bin/dirname "$target")
@@ -219,7 +223,7 @@ main() {
       -D "GIT_P4=$gp4" -D "GIT_P5=$gp5" -D "GIT_P6=$gp6" "$@"
   fi
   exec /usr/bin/sandbox-exec -f "$GUARD_DIR/claude_code_ide.sb" \
-    -D "HOME_DIR=$HOME_DIR" -D "PROJECT_DIR=$project" -D "PROXY_PORT=$LISTEN_PORT" \
+    -D "HOME_DIR=$HOME_DIR" -D "SCREENSHOTS=$SCREENSHOTS" -D "PROJECT_DIR=$project" -D "PROXY_PORT=$LISTEN_PORT" \
     -D "IDE_PORT=${IDE_PORT:-$LISTEN_PORT}" -D "CLAUDE_CONFIG_ROOT=$CFG_ROOT" \
     -D "PROJECT_P1=$p1" -D "PROJECT_P2=$p2" -D "PROJECT_P3=$p3" \
     -D "PROJECT_P4=$p4" -D "PROJECT_P5=$p5" -D "PROJECT_P6=$p6" \

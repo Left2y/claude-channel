@@ -5,7 +5,7 @@ enum SecuritySection: String, CaseIterable {
     case clients = "客户端连接"
     case components = "组件版本"
     case probes = "负向探测"
-    case checks = "七项核验"
+    case checks = "八项核验"
 }
 
 struct ProtectionEvidenceView: View {
@@ -17,14 +17,14 @@ struct ProtectionEvidenceView: View {
     @State private var errorMessage: String?
     @State private var useLaunchTier = false
 
-    private var profile: String { useLaunchTier ? store.sandbox : "paranoid" }
+    private var profile: String { useLaunchTier ? store.sandbox : store.daemonSandboxProfile }
 
-    private var tierName: String {
-        switch store.sandbox {
+    private func tierName(_ profile: String) -> String {
+        switch profile {
         case "paranoid": return "全量隔离"
         case "strict": return "通道锁定"
         case "daily": return "零打扰"
-        case "off": return "关闭"
+        case "off": return "关闭（手动）"
         default: return "未知"
         }
     }
@@ -53,16 +53,11 @@ struct ProtectionEvidenceView: View {
                 .foregroundStyle(.secondary)
 
                 if section == .policy {
-                    if store.sandbox == "paranoid" {
-                        Text("守护 CLI / IDE 与启动中心当前均选用全量隔离规则。")
-                            .font(.callout)
-                    } else {
-                        Picker("检查入口", selection: $useLaunchTier) {
-                            Text("守护 CLI / IDE（全量隔离）").tag(false)
-                            Text("启动中心（\(tierName)）").tag(true)
-                        }
-                        .fixedSize().controlSize(.small)
+                    Picker("检查入口", selection: $useLaunchTier) {
+                        Text("守护 CLI / IDE（\(tierName(store.daemonSandboxProfile))）").tag(false)
+                        Text("启动中心（\(tierName(store.sandbox))）").tag(true)
                     }
+                    .fixedSize().controlSize(.small)
                 }
                 if let errorMessage {
                     Label(errorMessage, systemImage: "exclamationmark.triangle")

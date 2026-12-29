@@ -62,6 +62,18 @@
   (subpath (home-path "/ClaudeWorkspace")) (subpath (home-path "/Documents"))
   (subpath (home-path "/Downloads")) (subpath (home-path "/.claude/projects"))
   (literal (home-path "/.claude.json")) (subpath (home-path "/.local/state/claude")))
+;; Screenshots are readable. The app's native temp directory is already outside HOME.
+(allow file-read*
+  (subpath (string-append (param "HOME_DIR") "/Desktop"))
+  (subpath (string-append (param "HOME_DIR") "/Pictures"))
+  (subpath (string-append (param "HOME_DIR") "/.local/share/claude-channel/engine/tools")))
+(if (param "SCREENSHOTS") (allow file-read* (subpath (param "SCREENSHOTS"))))
+(allow file-read* file-write*
+  (subpath (string-append (param "HOME_DIR") "/.npm/_npx"))
+  (subpath (string-append (param "HOME_DIR") "/.cache/uv"))
+  (subpath (string-append (param "HOME_DIR") "/Library/Caches/uv"))
+  (subpath (string-append (param "HOME_DIR") "/.bun/install/cache"))
+  (subpath (string-append (param "HOME_DIR") "/Library/Caches/pnpm")))
 (deny file-read* file-write*
   (subpath (home-path "/.config/alma/claude-channel"))
   (subpath (home-path "/Library/Keychains")))
@@ -72,3 +84,9 @@
     (subpath (home-path "/Library/Keychains"))
     (regex #"/Library/Keychains/([.]fl[0-9A-Fa-f]+|lck~login[.]keychain-db|login[.]keychain-db([.][-A-Za-z0-9_]+)?)$")))
 (deny file-write* (subpath (home-path "/.local/share/claude-channel")))
+(allow file-read*
+  (subpath "/usr/share/zoneinfo")
+  (subpath "/private/var/db/timezone"))
+(deny file-read*
+  (literal "/private/etc/localtime")
+  (literal "/etc/localtime"))

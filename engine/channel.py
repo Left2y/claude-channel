@@ -34,7 +34,9 @@ import ipaddress
 import json
 import os
 import plistlib
+import pwd
 import re
+import secrets
 import select
 import shutil
 import signal
@@ -55,6 +57,7 @@ from contextlib import contextmanager, redirect_stdout
 if __name__ == "__main__" and sys.flags.isolated:
     sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
+import bridge_policy
 import clash_override
 import client_evidence
 import exit_history
@@ -62,7 +65,7 @@ import mihomo
 import project_permissions
 import runtime_evidence
 
-APP_VERSION = "3.40"
+APP_VERSION = "3.50"
 
 HOME = os.path.expanduser("~")
 CFG_DIR = os.path.join(HOME, ".config/alma/claude-channel")
@@ -74,8 +77,64 @@ LOG_PATH = os.path.join(STATE_DIR, "bridge.log")
 LOCK_FLAG = os.path.join(STATE_DIR, "lock.flag")
 
 DEFAULT_TZ = "America/New_York"
+TZ_MODES = ("auto", "manual")
+RANDOM_PORT_MIN = 30000
+RANDOM_PORT_MAX = 59999
 _TZ_RE = re.compile(r"^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+){0,2}$")
 _ZONEINFO_DIR = "/usr/share/zoneinfo"
+
+COLO_TZ_MAP = {
+    # US Pacific
+    **dict.fromkeys(("LAX", "SJC", "SFO", "SEA", "SAN", "PDX", "SMF", "LAS", "OAK", "RNO", "FAT", "SNA"), "America/Los_Angeles"),
+    # US Mountain & Arizona
+    **dict.fromkeys(("DEN", "SLC", "ABQ", "BOI", "COS", "ELP"), "America/Denver"),
+    **dict.fromkeys(("PHX", "TUS"), "America/Phoenix"),
+    # US Central
+    **dict.fromkeys(("DFW", "IAH", "AUS", "ORD", "MSP", "STL", "MCI", "SAT", "MSY", "MEM", "BNA", "MKE", "OKC", "OMA", "TUL", "DAL", "HOU"), "America/Chicago"),
+    # US Eastern
+    **dict.fromkeys(("EWR", "JFK", "LGA", "IAD", "DCA", "BWI", "BOS", "MIA", "ATL", "CLT", "PHL", "DTW", "MCO", "TPA", "FLL", "RDU", "PIT", "CLE", "CMH", "IND", "JAX", "BUF", "RIC", "ORF", "BHM", "CVG", "SDF"), "America/New_York"),
+    # US Alaska & Hawaii
+    "ANC": "America/Anchorage",
+    "HNL": "Pacific/Honolulu",
+    # Canada
+    "YVR": "America/Vancouver",
+    "YYC": "America/Edmonton",
+    "YEG": "America/Edmonton",
+    "YWG": "America/Winnipeg",
+    "YYZ": "America/Toronto",
+    "YUL": "America/Toronto",
+    "YOW": "America/Toronto",
+    "YHZ": "America/Halifax",
+    # Europe
+    **dict.fromkeys(("LHR", "MAN"), "Europe/London"),
+    "DUB": "Europe/Dublin",
+    "AMS": "Europe/Amsterdam",
+    **dict.fromkeys(("FRA", "MUC", "DUS", "HAM", "BER"), "Europe/Berlin"),
+    **dict.fromkeys(("CDG", "MRS", "LYS"), "Europe/Paris"),
+    **dict.fromkeys(("MAD", "BCN"), "Europe/Madrid"),
+    **dict.fromkeys(("MXP", "FCO"), "Europe/Rome"),
+    "ZRH": "Europe/Zurich",
+    "VIE": "Europe/Vienna",
+    "WAW": "Europe/Warsaw",
+    "ARN": "Europe/Stockholm",
+    "CPH": "Europe/Copenhagen",
+    "HEL": "Europe/Helsinki",
+    "OSL": "Europe/Oslo",
+    "BRU": "Europe/Brussels",
+    "LIS": "Europe/Lisbon",
+    "PRG": "Europe/Prague",
+    "ATH": "Europe/Athens",
+    # Asia-Pacific
+    **dict.fromkeys(("NRT", "HND", "KIX", "FUK", "OKA"), "Asia/Tokyo"),
+    "ICN": "Asia/Seoul",
+    "SIN": "Asia/Singapore",
+    "HKG": "Asia/Hong_Kong",
+    **dict.fromkeys(("TPE", "KHH"), "Asia/Taipei"),
+    **dict.fromkeys(("SYD", "MEL"), "Australia/Sydney"),
+    "BNE": "Australia/Brisbane",
+    "PER": "Australia/Perth",
+    "AKL": "Pacific/Auckland",
+}
 
 DEFAULTS = {
     # Clash Party 兼容入口。向导也可保存显式的本机控制器。
@@ -86,6 +145,8 @@ DEFAULTS = {
     # 专属通道监听
     "listen_host": "127.0.0.1",
     "listen_port": 10808,
+    "sandbox_profile": "strict",
+    "bridge_allow_third_party": True,
     # 上游：mihomo 混合端口
     "upstream_host": "127.0.0.1",
     "upstream_port": 7890,
@@ -98,6 +159,7 @@ DEFAULTS = {
     "verify_interval": 30,
     # 注入环境（run 子命令）
     "tz": DEFAULT_TZ,
+    "tz_mode": "auto",
     "lang": "en_US.UTF-8",
 }
 
@@ -116,6 +178,108 @@ def is_valid_tz(value):
 
 def validate_tz(value, default=DEFAULT_TZ):
     return value if is_valid_tz(value) else default
+
+
+def validate_tz_mode(value, default="auto"):
+    return value if value in TZ_MODES else default
+
+
+def colo_to_tz(colo):
+    if not isinstance(colo, str):
+        return ""
+    tz = COLO_TZ_MAP.get(colo.strip().upper(), "")
+    return tz if tz and is_valid_tz(tz) else ""
+
+
+def resolve_tz(cfg, state=None):
+    """Resolve effective timezone from tz_mode ('auto' | 'manual') and latest valid egress colo."""
+    cfg = cfg or {}
+    mode = validate_tz_mode(cfg.get("tz_mode"), default="auto")
+    saved_tz = validate_tz(cfg.get("tz"))
+    st = state if isinstance(state, dict) else read_state()
+    colo = ""
+    if isinstance(st, dict) and st.get("ok") is True:
+        same_group = not st.get("group") or not cfg.get("group") or st.get("group") == cfg.get("group")
+        same_node = not cfg.get("bound_node") or st.get("node") == cfg.get("bound_node")
+        if same_group and same_node and isinstance(st.get("colo"), str):
+            colo = st["colo"].strip().upper()
+    colo_tz = colo_to_tz(colo)
+    if mode == "auto" and colo_tz:
+        effective = colo_tz
+        source = "colo"
+    else:
+        effective = saved_tz
+        source = "manual" if mode == "manual" else "config"
+    mismatch = bool(mode == "manual" and colo_tz and saved_tz != colo_tz)
+    return {
+        "tz": effective,
+        "tz_mode": mode,
+        "saved_tz": saved_tz,
+        "colo": colo,
+        "colo_tz": colo_tz,
+        "tz_mismatch": mismatch,
+        "tz_source": source,
+    }
+
+
+def effective_tz(cfg, state=None):
+    return resolve_tz(cfg, state=state)["tz"]
+
+
+def _is_port_free(host, port):
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        sock.bind((host, port))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def _forbidden_listen_ports(cfg, *, include_live=True):
+    cfg = cfg or {}
+    forbidden = set(project_permissions.BLOCKED_PORTS) | {10808}
+    for key in ("upstream_port", "mixed_port", "mixed-port", "controller_port"):
+        val = cfg.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and 1 <= val <= 65535:
+            forbidden.add(val)
+        elif isinstance(val, str) and val.isdigit() and 1 <= int(val) <= 65535:
+            forbidden.add(int(val))
+    endpoint = str(cfg.get("controller_endpoint") or "").strip()
+    if endpoint and not endpoint.startswith("/") and (cfg.get("controller_transport") == "http" or "://" in endpoint or ":" in endpoint):
+        try:
+            cport = urlsplit(endpoint if "://" in endpoint else "http://" + endpoint).port
+            if cport:
+                forbidden.add(cport)
+        except ValueError:
+            pass
+    for port in cfg.get("_service_ports") or ():
+        if isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535:
+            forbidden.add(port)
+    if include_live:
+        try:
+            forbidden.update(active_listeners(cfg))
+        except Exception:
+            pass
+    return forbidden
+
+
+def pick_random_port(cfg=None, *, host=None, exclude=()):
+    """Select an available loopback TCP port in 30000-59999 outside reserved proxy/controller ports."""
+    bind_host = _validate_loopback_host(host or (cfg or {}).get("listen_host", "127.0.0.1"))
+    forbidden = _forbidden_listen_ports(cfg or {}) | {int(p) for p in exclude if isinstance(p, int)}
+    span = RANDOM_PORT_MAX - RANDOM_PORT_MIN + 1
+    seen = set()
+    for _ in range(256):
+        candidate = RANDOM_PORT_MIN + secrets.randbelow(span)
+        if candidate in seen or candidate in forbidden or _sandbox_allows_port(candidate):
+            continue
+        seen.add(candidate)
+        if _is_port_free(bind_host, candidate):
+            return candidate
+    raise ValueError(f"未能在 {RANDOM_PORT_MIN}-{RANDOM_PORT_MAX} 范围内找到空闲监听端口")
 
 
 def _validate_loopback_host(host):
@@ -241,16 +405,23 @@ def load_cfg():
     except (OSError, ValueError):
         cfg["tz_valid"] = False
     cfg["tz"] = validate_tz(cfg.get("tz"))
+    cfg["tz_mode"] = validate_tz_mode(cfg.get("tz_mode"))
     return cfg
 
 
 def save_cfg(cfg, *, strict_tz=False):
     out = dict(cfg)
     out.pop("tz_valid", None)
+    out.pop("_service_ports", None)
+    out.pop("saved_tz", None)
     raw_tz = out.get("tz", DEFAULT_TZ)
     if strict_tz and not is_valid_tz(raw_tz):
         raise ValueError("时区配置无效，请选择有效的 IANA 时区（如 America/New_York）")
     out["tz"] = validate_tz(raw_tz)
+    raw_mode = out.get("tz_mode", "auto")
+    if strict_tz and raw_mode not in TZ_MODES:
+        raise ValueError("时区模式无效，仅支持 auto 或 manual")
+    out["tz_mode"] = validate_tz_mode(raw_mode)
     out["listen_host"] = _validate_loopback_host(out.get("listen_host", "127.0.0.1"))
     out["upstream_host"] = _validate_loopback_host(out.get("upstream_host", "127.0.0.1"))
     if os.path.dirname(os.path.abspath(CFG_PATH)) == os.path.abspath(CFG_DIR):
@@ -345,6 +516,13 @@ def _sandbox_allows_port(port):
         if str(port) in ports or "*" in ports:
             return True
     return False
+
+
+def active_listeners(cfg):
+    settings = mihomo.request(cfg, "GET", "/configs", timeout=2)
+    if settings.get("mixed-port") != cfg["upstream_port"]:
+        raise ValueError("混合端口已改变，请重新接入")
+    return project_permissions.listener_ports(settings)
 
 
 def check_mihomo_mode(cfg, secret=None):
@@ -580,13 +758,19 @@ def _pre_dial_check(cfg, host, port):
     """Fail closed before SOCKS5 CONNECT if mode/node drifted or route provably bypasses group."""
     if forced_lock() or not STATE["ok"]:
         raise OSError("通道已锁定")
+    if not 1 <= port <= 65535:
+        raise ValueError("无效的目标端口")
+    protected = bridge_policy.requires_chain(host, cfg.get("bridge_allow_third_party", True))
     check_mihomo_mode(cfg)
     if not cfg.get("bound_node") or group_now(cfg) != cfg["bound_node"]:
         raise ValueError("当前节点与绑定节点不一致，已拒绝建立隧道")
+    if not protected:
+        return False
     rules = _cached_rules(cfg)
     target, rule_detail = _audit_route(host, port, rules)
     if target is not None and target != cfg["group"]:
         raise ValueError(f"预检拦截：目标将走 {target}（{rule_detail}），非绑定策略组 {cfg['group']}")
+    return True
 
 
 async def _socks_send_connect(reader, writer, host, port):
@@ -623,7 +807,8 @@ async def upstream_dial(cfg, host, port, client=None):
     if cfg is not STATE.get("cfg") or not STATE["ok"] or forced_lock():
         raise OSError("通道已锁定")
     upstream_host = _validate_loopback_host(cfg["upstream_host"])
-    await asyncio.to_thread(_pre_dial_check, cfg, host, port)
+    host = bridge_policy.canonical_host(host)
+    protected = await asyncio.to_thread(_pre_dial_check, cfg, host, port)
     if cfg is not STATE.get("cfg") or not STATE["ok"] or forced_lock():
         raise OSError("通道已锁定")
     reader, writer = await asyncio.wait_for(
@@ -633,9 +818,9 @@ async def upstream_dial(cfg, host, port, client=None):
         if cfg is not STATE.get("cfg") or not STATE["ok"] or forced_lock():
             raise OSError("通道已锁定")
         await asyncio.wait_for(_socks_send_connect(reader, writer, host, port), timeout=6)
-        source_port = writer.get_extra_info("sockname")[1]
-        # Check the live route before accepting the SOCKS reply or forwarding client data.
-        await asyncio.to_thread(check_proxy_chain, cfg, source_port, host, port, kill_on_mismatch=True)
+        if protected:
+            source_port = writer.get_extra_info("sockname")[1]
+            await asyncio.to_thread(check_proxy_chain, cfg, source_port, host, port, kill_on_mismatch=True)
         await asyncio.wait_for(_socks_read_reply(reader), timeout=6)
         if cfg is not STATE.get("cfg") or not STATE["ok"] or forced_lock():
             raise OSError("通道已锁定")
@@ -698,7 +883,7 @@ async def handle_socks5(cfg, reader, writer, client):
         host = socket.inet_ntoa(await reader.readexactly(4))
     elif atyp == 3:
         n = (await reader.readexactly(1))[0]
-        host = (await reader.readexactly(n)).decode("utf-8", "ignore")
+        host = (await reader.readexactly(n)).decode("utf-8")
     elif atyp == 4:
         host = socket.inet_ntop(socket.AF_INET6, await reader.readexactly(16))
     else:
@@ -992,7 +1177,7 @@ def pid_alive(pid):
 
 
 INSTALLED_ENGINE_DIR = os.path.join(STATE_DIR, "engine")
-_ENGINE_FILES = ("channel.py", "mihomo.py", "project_permissions.py", "doctor.py",
+_ENGINE_FILES = ("channel.py", "bridge_policy.py", "mihomo.py", "project_permissions.py", "doctor.py",
                  "policy_evidence.py", "client_evidence.py", "runtime_evidence.py",
                  "clash_override.py", "exit_history.py", "negative_probe.py",
                  "diag_report.py", "update_check.py", "profiles/selftest.py",
@@ -1019,7 +1204,8 @@ def _install_runtime(src, dest, files, *, daemon_src=None):
                 target = os.path.join(stage, relative_dest)
                 os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
                 shutil.copyfile(source, target)
-                os.chmod(target, 0o700 if name.endswith((".py", ".sh")) else 0o600)
+                executable = name.endswith((".py", ".sh")) or name.startswith("tools/")
+                os.chmod(target, 0o700 if executable else 0o600)
             if not os.path.exists(dest):
                 os.rename(stage, dest)
                 return
@@ -1050,7 +1236,11 @@ def _ensure_installed_engine(force=False):
     daemon_src = _guard_daemon_dir()
     if not daemon_src:
         raise ValueError("无法找到随引擎分发的守护运行时")
-    _install_runtime(os.path.dirname(cur), INSTALLED_ENGINE_DIR, _ENGINE_FILES, daemon_src=daemon_src)
+    root = os.path.dirname(cur)
+    files = _ENGINE_FILES
+    if os.path.basename(root) == "Resources" or os.path.isdir(os.path.join(root, "tools")):
+        files += tuple("tools/" + name for name in runtime_evidence.TOOLS)
+    _install_runtime(root, INSTALLED_ENGINE_DIR, files, daemon_src=daemon_src)
     return os.path.join(INSTALLED_ENGINE_DIR, "channel.py")
 
 
@@ -1077,6 +1267,14 @@ def _standalone_pid():
 
 
 def _launchd_pid(label):
+    # LaunchAgents use fixed labels and do not inherit a test process's paths.
+    if os.environ.get("CLAUDE_CHANNEL_STATE") or os.environ.get("CLAUDE_CHANNEL_CONFIG"):
+        account_home = pwd.getpwuid(os.getuid()).pw_dir
+        default_state = os.path.join(account_home, ".local/share/claude-channel")
+        default_cfg = os.path.join(account_home, ".config/alma/claude-channel/config.json")
+        if (os.path.realpath(STATE_DIR) != os.path.realpath(default_state)
+                or os.path.realpath(CFG_PATH) != os.path.realpath(default_cfg)):
+            return 0
     try:
         job = subprocess.run(["/bin/launchctl", "print", f"gui/{os.getuid()}/{label}"],
                              capture_output=True, text=True, timeout=2)
@@ -1159,11 +1357,13 @@ def cmd_status(cfg, as_json=False):
         }
     reset_snap = eh_summary.get("snapshot") or {"active_snapshot": False, "post_reset_ip_collision": False, "message": ""}
     collision = bool(eh_summary.get("post_reset_ip_collision"))
+    tz_info = resolve_tz(cfg, state=st)
 
     out = {
         "channel": "up" if channel_running else ("port-open" if up else "down"),
         "via": "launchd" if via_launchd else "standalone",
-        "listen": f"{cfg['listen_host']}:{cfg['listen_port']}",
+        "listen": f"{cfg['listen_host']}:{listen_port(cfg)}",
+        "listen_port": listen_port(cfg),
         "pid": pid if running else 0,
         "group": st.get("group", cfg["group"]),
         "node": st.get("node", "") or cur_node,
@@ -1176,11 +1376,18 @@ def cmd_status(cfg, as_json=False):
         "age_sec": int(time.time() - st.get("ts", 0)) if st else None,
         "channel_running": channel_running,
         "bound_node": cfg.get("bound_node", ""),
-        "tz": validate_tz(cfg.get("tz")),
+        "tz": tz_info["tz"],
+        "tz_mode": tz_info["tz_mode"],
+        "saved_tz": tz_info["saved_tz"],
+        "colo_tz": tz_info["colo_tz"],
+        "tz_mismatch": tz_info["tz_mismatch"],
         "tz_valid": cfg.get("tz_valid", is_valid_tz(cfg.get("tz"))),
         "locked": locked,
         "lock_reason": lock_reason,
         "guard_running": guard_running,
+        "sandbox_profile": project_permissions.profile_name(cfg),
+        "bridge_allow_third_party": cfg.get("bridge_allow_third_party", True) is True,
+        "browser_restart_required": client_evidence.browser_restart_required(sys.modules[__name__], cfg),
         "watch_running": bool(watch_pid > 0),
         "watch_pid": watch_pid,
         "desktop_installed": os.path.exists("/Applications/Claude.app"),
@@ -1197,10 +1404,16 @@ def cmd_status(cfg, as_json=False):
         how = f"launchd 常驻" if via_launchd else f"pid {pid}"
     else:
         how = "端口被别的程序占着" if up else "未启动"
+    if out["browser_restart_required"]:
+        print("请重启专属浏览器以应用新的时区或端口")
     print(f"通道监听 : {out['listen']}  [{how}]")
     print(f"策略组   : {cfg['group']}  →  {out['node'] or '<未读>'}")
     fam = f"（{out['family']}）" if out.get("family") else ""
     print(f"真实出口 : {out['egress_ip']}{fam}  {out['loc']}/{out['colo']}")
+    tz_mode_text = "自动跟随出口" if out["tz_mode"] == "auto" else "手动指定"
+    print(f"通道时区 : {out['tz']}  [{tz_mode_text}]")
+    if out["tz_mismatch"]:
+        print(f"⚠️ 时区错位提示：当前手动时区 {out['saved_tz']} 与出口 {out['colo']} 推断时区 {out['colo_tz']} 不一致")
     print(f"48h 出口 : {eh_summary['unique_ips']} 个唯一 IP · {eh_summary['drift_count']} 次漂移")
     if collision:
         print(f"⚠️ 清理后撞旧 IP 告警 (post_reset_ip_collision)：{reset_snap.get('message') or '请更换住宅节点'}")
@@ -1281,6 +1494,14 @@ def _proxy_env_urls(cfg):
     return host, port, f"http://{host_url}:{port}", f"socks5h://{host_url}:{port}"
 
 
+def add_pasteboard_tools(env):
+    for root in (INSTALLED_ENGINE_DIR, os.path.dirname(os.path.abspath(__file__))):
+        tools = os.path.join(root, "tools")
+        if all(os.access(os.path.join(tools, name), os.X_OK) for name in runtime_evidence.TOOLS):
+            env["PATH"] = tools + os.pathsep + env.get("PATH", os.defpath)
+            break
+
+
 def cmd_run(cfg, argv):
     res = verify(cfg)
     save_state(res)
@@ -1301,11 +1522,12 @@ def cmd_run(cfg, argv):
         print("请先启动并解锁专属通道", file=sys.stderr)
         return 1
     env = dict(os.environ)
+    add_pasteboard_tools(env)
     env["HTTP_PROXY"] = env["http_proxy"] = http_proxy
     env["HTTPS_PROXY"] = env["https_proxy"] = http_proxy
     env["ALL_PROXY"] = env["all_proxy"] = socks_proxy
     env["NO_PROXY"] = env["no_proxy"] = "localhost,127.0.0.1,::1"
-    env["TZ"] = validate_tz(cfg.get("tz"))
+    env["TZ"] = effective_tz(cfg, state=res)
     env["LANG"] = cfg["lang"]
     env["LC_ALL"] = cfg["lang"]
     env.pop("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", None)
@@ -1359,11 +1581,12 @@ def cmd_open_desktop(cfg):
         return 1
 
     env = dict(os.environ)
+    add_pasteboard_tools(env)
     env["HTTP_PROXY"] = env["http_proxy"] = http_proxy
     env["HTTPS_PROXY"] = env["https_proxy"] = http_proxy
     env["ALL_PROXY"] = env["all_proxy"] = socks_proxy
     env["NO_PROXY"] = env["no_proxy"] = "localhost,127.0.0.1,::1"
-    env["TZ"] = validate_tz(cfg.get("tz"))
+    env["TZ"] = effective_tz(cfg, state=st)
     env["LANG"] = cfg.get("lang") or DEFAULTS["lang"]
     env["LC_ALL"] = env["LANG"]
     env["CLAUDE_XNU_SANDBOXED"] = "1"
@@ -1455,6 +1678,9 @@ def _resolve_real_claude_bin():
 
 def _desktop_profile_params(cfg):
     params = {"PROXY_PORT": listen_port(cfg)}
+    screenshots = project_permissions.screenshot_dir()
+    if screenshots:
+        params["SCREENSHOTS"] = screenshots
     record = os.path.join(GUARD_DIR, "originals", "claude")
     try:
         with open(record, encoding="utf-8") as stream:
@@ -1469,9 +1695,9 @@ def _desktop_profile_params(cfg):
 def cmd_sandbox(cfg, profile, argv, skip_verify=False):
     """在 XNU 沙盒里跑命令：先核验通道，再 sandbox-exec（避免与 IP Guard 嵌套崩溃）。"""
     prof = os.path.join(PROFILE_DIR, f"claude_{profile}.sb")
-    if profile == "paranoid":
+    if profile == project_permissions.profile_name(cfg):
         installed_ide = os.path.join(GUARD_DIR, "claude_code_ide.sb")
-        if os.path.isfile(installed_ide):
+        if project_permissions.installed_level(installed_ide) == profile:
             prof = installed_ide
     if not os.path.exists(prof):
         print(f"没有这个 profile：{prof}", file=sys.stderr)
@@ -1502,11 +1728,12 @@ def cmd_sandbox(cfg, profile, argv, skip_verify=False):
         return 1
 
     env = dict(os.environ)
+    add_pasteboard_tools(env)
     env["HTTP_PROXY"] = env["http_proxy"] = http_proxy
     env["HTTPS_PROXY"] = env["https_proxy"] = http_proxy
     env["ALL_PROXY"] = env["all_proxy"] = socks_proxy
     env["NO_PROXY"] = env["no_proxy"] = "localhost,127.0.0.1,::1"
-    env["TZ"] = validate_tz(cfg.get("tz"))
+    env["TZ"] = effective_tz(cfg, state=None if skip_verify else res)
     env["LANG"] = cfg["lang"]
     env["LC_ALL"] = cfg["lang"]
     env.pop("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", None)
@@ -1542,7 +1769,14 @@ def cmd_sandbox(cfg, profile, argv, skip_verify=False):
         return 1
 
     env["CLAUDE_XNU_SANDBOXED"] = "1"
-    cmd = project_permissions.sandbox_args(prof, proj, proxy_port=port, executable=bin_path)
+    rules = ""
+    if not skip_verify:
+        try:
+            rules = project_permissions.local_rules(dict(cfg, _service_ports=active_listeners(cfg)), profile)
+        except (ValueError, OSError, mihomo.ControllerError) as exc:
+            print(f"无法核实本机服务端口：{exc}", file=sys.stderr)
+            return 1
+    cmd = project_permissions.sandbox_args(prof, proj, proxy_port=port, executable=bin_path, network_rules=rules)
     cmd.extend(["--", *launch_argv])
     print(f"🛡 沙盒档位 {profile}｜通道 {res.get('node')} / {mask(res.get('ip'))} {res.get('loc')}",
           file=sys.stderr)
@@ -1682,20 +1916,32 @@ finally:
 assert rc in (errno.EPERM, errno.EACCES), f"upstream port {upstream_port} reachable: errno={rc}"
 
 # 4. Verify $HOME and /Applications directory listing are denied.
-for target in (home, "/Applications"):
+for target in ((home, "/Applications") if sys.argv[2] == "paranoid" else ()):
     blocked = False
     try:
         os.listdir(target)
     except PermissionError:
         blocked = True
     assert blocked, f"directory exposed: {target}"
+
+# 5. Verify /private/etc/localtime is blocked while zoneinfo remains readable.
+lt_blocked = False
+try:
+    open("/private/etc/localtime", "rb").close()
+except PermissionError:
+    lt_blocked = True
+assert lt_blocked, "/private/etc/localtime exposed"
+open("/usr/share/zoneinfo/America/New_York", "rb").close()
 """
 
 
 def _ide_sb_selftest(cfg=None):
     """Clean-room inline sandbox verification without staging temp scripts in PROJECT_DIR."""
     installed = os.path.join(GUARD_DIR, "claude_code_ide.sb")
-    prof = installed if os.path.isfile(installed) else os.path.join(PROFILE_DIR, "claude_paranoid.sb")
+    level = project_permissions.profile_name(cfg or {})
+    prof = installed if os.path.isfile(installed) else os.path.join(PROFILE_DIR, f"claude_{level}.sb")
+    if prof == installed and project_permissions.installed_level(installed) != level:
+        return False, "已安装守护规则与所选档位不一致，请刷新守护"
     if not os.path.isfile(prof):
         return False, "未找到 IDE 沙盒规则"
     proj = _safe_project_dir()
@@ -1705,7 +1951,7 @@ def _ide_sb_selftest(cfg=None):
     except Exception:
         upstream_port = 7890
     cmd = project_permissions.sandbox_args(prof, proj, proxy_port=listen_port(cfg), executable=py)
-    cmd.extend(["--", py, "-I", "-B", "-S", "-c", _CLEAN_IDE_SB_PROBE, str(upstream_port)])
+    cmd.extend(["--", py, "-I", "-B", "-S", "-c", _CLEAN_IDE_SB_PROBE, str(upstream_port), level])
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
         if r.returncode == 0:
@@ -1729,8 +1975,31 @@ def is_recommended_node(cfg, name):
     return bool(re.search(cfg["node_allow"], name) and not re.search(cfg["node_deny"], name))
 
 
+def local_access_check(cfg, state=None):
+    level = project_permissions.profile_name(cfg)
+    third_party = "允许第三方公网服务" if cfg.get("bridge_allow_third_party", True) is True else "仅允许受保护的服务"
+    tz_info = resolve_tz(cfg, state=state)
+    tz_tag = "自动" if tz_info["tz_mode"] == "auto" else "手动"
+    port = listen_port(cfg)
+    details = [f"守护档位 {level}", third_party, f"端口 {port}", f"时区 {tz_info['tz']}（{tz_tag}）"]
+    state_val = "ok"
+    if tz_info["tz_mismatch"]:
+        state_val = "warn"
+        details.append(f"手动时区与出口 {tz_info['colo']} 推断时区（{tz_info['colo_tz']}）不一致")
+    if port == 10808:
+        details.append("仍使用旧版默认端口 10808，可在面板随机更换高位端口")
+    if client_evidence.browser_restart_required(sys.modules[__name__], cfg):
+        state_val = "warn"
+        details.append("请重启专属浏览器以应用新的时区或端口")
+    installed = os.path.join(GUARD_DIR, project_permissions.PROFILE_NAME)
+    if os.path.isfile(installed) and project_permissions.installed_level(installed) != level:
+        state_val = "warn"
+        details.append("守护尚未应用所选档位")
+    return {"key": "local_access", "title": "本地访问与通道策略", "state": state_val, "detail": "，".join(details)}
+
+
 def collect_checks(cfg):
-    """七项「全链路安全穿透核验」（mihomo 版）。"""
+    """检查沙盒、通道与守护状态。"""
     items = []
 
     def add(key, title, state, detail):
@@ -1745,7 +2014,7 @@ def collect_checks(cfg):
     # 2 IDE 沙盒：Clean-room 内联穿透核验（无临时文件竞争）
     ok, err = _ide_sb_selftest(cfg)
     add("ide_sandbox", "Claude Code / IDE 内核沙盒", "ok" if ok else "fail",
-        "本次探测已拦截硬件标识、上游代理端口直连及主目录和 /Applications 的目录枚举。" if ok else (f"自检未通过：{err}" if err else "自检未通过"))
+        "当前档位已拦截硬件标识读取和上游代理端口直连。" if ok else (f"自检未通过：{err}" if err else "自检未通过"))
 
     # 3 更新沙盒：实测编译 claude_updater.sb
     upd_sb = _active_daemon_profile("claude_updater.sb")
@@ -1827,6 +2096,7 @@ def collect_checks(cfg):
         add("cli_takeover", "CLI + IDE 沙盒接管", "off",
             "未接管（守护未启动；点「启动守护」才会接管 claude 命令）")
 
+    items.append(local_access_check(cfg, state=st))
     return {"ts": int(time.time()), "items": items, "_live_ip": st.get("ip", "")}
 
 
@@ -1837,9 +2107,13 @@ def cmd_checks(cfg, as_json=False, cached=False):
         try:
             obj = _json_object(CHECK_CACHE_PATH)
             expected = {"desktop_sandbox", "ide_sandbox", "updater_sandbox", "egress", "stripe", "telemetry", "cli_takeover"}
-            if (obj.get("version") == 3 and isinstance(obj.get("items"), list) and len(obj["items"]) == len(expected)
+            if obj.get("version") == 4:
+                expected.add("local_access")
+            if (obj.get("version") in (3, 4) and isinstance(obj.get("items"), list) and len(obj["items"]) == len(expected)
                     and {i["key"] for i in obj["items"]} == expected
                     and all(i.get("state") in ("ok", "na", "off", "fail", "warn") for i in obj["items"])):
+                obj["items"] = [item for item in obj["items"] if item["key"] != "local_access"]
+                obj["items"].append(local_access_check(cfg))
                 data = obj
         except Exception:
             data = None
@@ -1847,7 +2121,7 @@ def cmd_checks(cfg, as_json=False, cached=False):
         try:
             data = collect_checks(cfg)
             live_ip = str(data.pop("_live_ip", "") or "")
-            data["version"] = 3
+            data["version"] = 4
             _ensure_private_dir(GUARD_DIR)
             write_json(CHECK_CACHE_PATH, data, mode=0o600)
         except Exception as e:
@@ -2154,6 +2428,11 @@ def _restore_settings_env(cfg):
             legacy.update(CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_TELEMETRY="1",
                           DISABLE_ERROR_REPORTING="1", DISABLE_AUTOUPDATER="1", DO_NOT_TRACK="1",
                           CLAUDE_CODE_ATTRIBUTION_HEADER="0", CLAUDE_CODE_DISABLE_TERMINAL_TITLE="1")
+            lang = candidate.get("lang") or DEFAULTS["lang"]
+            legacy.update(LANG=lang, LC_ALL=lang)
+            cand_tzs = {validate_tz(candidate.get("tz")), effective_tz(candidate)}
+            if fields.get("TZ") in cand_tzs:
+                legacy["TZ"] = fields["TZ"]
             break
     return _restore_guard_settings(path, env=True, legacy=legacy)
 
@@ -2286,7 +2565,8 @@ def cmd_guard(cfg, action, daemon_dir=None):
     dest = os.path.join(GUARD_DIR, "daemon")
     _ensure_private_dir(GUARD_DIR)
     _install_runtime(src, dest, _DAEMON_FILES)
-    for source, name in ((os.path.join(PROFILE_DIR, "claude_paranoid.sb"), "claude_code_ide.sb"),
+    level = project_permissions.profile_name(cfg)
+    for source, name in ((os.path.join(PROFILE_DIR, f"claude_{level}.sb"), "claude_code_ide.sb"),
                          (os.path.join(dest, "profiles/claude_desktop.sb"), "claude_desktop.sb"),
                          (os.path.join(dest, "profiles/claude_updater.sb"), "claude_updater.sb"),
                          (os.path.join(dest, "claude_cli_sandbox.sh"), "claude_cli_sandbox.sh")):
@@ -3041,6 +3321,164 @@ def _legacy_guard_retired():
         return False
 
 
+def _sync_guard_after_config_change(cfg, *, guard_running=False):
+    """Synchronize guard wrapper config, network rules and managed settings.json after port/TZ changes."""
+    synced = {"channel_config": False, "settings": False, "network_rules": False}
+    guard_cfg = dict(cfg)
+    try:
+        guard_cfg["_service_ports"] = active_listeners(cfg)
+    except Exception:
+        pass
+    ide_profile = os.path.join(GUARD_DIR, project_permissions.PROFILE_NAME)
+    if os.path.isfile(ide_profile):
+        try:
+            project_permissions.install_for_guard(cfg=guard_cfg)
+            synced["network_rules"] = True
+        except (OSError, ValueError):
+            pass
+    cfg_path = os.path.join(GUARD_DIR, "channel_config.json")
+    if guard_running or os.path.isfile(cfg_path):
+        try:
+            existing = _json_object(cfg_path) if os.path.isfile(cfg_path) else {}
+        except ValueError:
+            existing = {}
+        try:
+            guard_py = existing.get("guard_python") or os.path.realpath(_find_python3())
+        except OSError:
+            guard_py = existing.get("guard_python") or sys.executable
+        data = {
+            "target_timezone": effective_tz(cfg),
+            "listen_host": _validate_loopback_host(cfg.get("listen_host", "127.0.0.1")),
+            "listen_port": listen_port(cfg),
+            "sandbox_profile": project_permissions.profile_name(cfg),
+            "screenshots": existing.get("screenshots") or project_permissions.screenshot_dir() or os.path.join(HOME, "Desktop"),
+            "guard_python": guard_py,
+            "reserved_ports": ",".join(map(str, sorted(project_permissions._reserved_ports(guard_cfg)))),
+        }
+        try:
+            _ensure_private_dir(GUARD_DIR)
+            write_json(cfg_path, data, mode=0o600)
+            synced["channel_config"] = True
+        except OSError:
+            pass
+    settings_path = os.path.join(HOME, ".claude/settings.json")
+    managed_settings = False
+    if guard_running:
+        managed_settings = True
+    else:
+        journal = os.path.join(GUARD_DIR, "originals/settings.json")
+        if os.path.isfile(journal):
+            try:
+                managed_settings = bool(_json_object(journal).get(settings_path))
+            except ValueError:
+                managed_settings = False
+    if managed_settings:
+        try:
+            _, _, http_url, socks_url = _proxy_env_urls(cfg)
+            bypass = "localhost,127.0.0.1,::1"
+            env = {"HTTP_PROXY": http_url, "HTTPS_PROXY": http_url, "ALL_PROXY": socks_url, "NO_PROXY": bypass}
+            env.update({k.lower(): v for k, v in env.items()})
+            lang = cfg.get("lang") or DEFAULTS["lang"]
+            env.update(DISABLE_TELEMETRY="1", DISABLE_ERROR_REPORTING="1", DISABLE_AUTOUPDATER="1",
+                       DO_NOT_TRACK="1", CLAUDE_CODE_ATTRIBUTION_HEADER="0",
+                       CLAUDE_CODE_DISABLE_TERMINAL_TITLE="1",
+                       TZ=effective_tz(cfg), LANG=lang, LC_ALL=lang)
+            apply_guard_settings(settings_path, env, env=True)
+            synced["settings"] = True
+        except (OSError, ValueError):
+            pass
+    return synced
+
+
+def cmd_port(cfg, *, randomize=False, set_port=None, as_json=False):
+    """Inspect or rotate the dedicated loopback bridge listen port."""
+    old_port = listen_port(cfg)
+    bind_host = _validate_loopback_host(cfg.get("listen_host", "127.0.0.1"))
+    _, was_running, was_via_launchd, pid = _bridge_running(cfg)
+
+    if not randomize and set_port is None:
+        out = {
+            "ok": True,
+            "listen_host": bind_host,
+            "listen_port": old_port,
+            "listen": f"{bind_host}:{old_port}",
+            "legacy_default_port": old_port == 10808,
+            "channel_running": bool(was_running),
+            "pid": pid if was_running else 0,
+        }
+        if as_json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            note = "（旧版默认端口，建议随机更换高位端口）" if old_port == 10808 else ""
+            print(f"本机通道端口：{bind_host}:{old_port}{note}")
+        return 0
+
+    try:
+        if randomize:
+            new_port = pick_random_port(cfg, host=bind_host, exclude={old_port})
+        else:
+            if type(set_port) is not int or not 1024 <= set_port <= 65535:
+                raise ValueError("监听端口必须在 1024–65535 之间")
+            forbidden = _forbidden_listen_ports(cfg)
+            if set_port in forbidden:
+                raise ValueError(f"端口 {set_port} 属于受保留的代理或控制器端口，禁止使用")
+            if _sandbox_allows_port(set_port):
+                raise ValueError(f"端口 {set_port} 已被沙盒放行，禁止作为通道端口")
+            if set_port != old_port and not _is_port_free(bind_host, set_port):
+                raise ValueError(f"端口 {set_port} 已被本机其他进程占用")
+            new_port = set_port
+
+        guard_running = bool(_launchd_pid(GUARD_LABEL))
+        _ensure_private_dir(STATE_DIR)
+        with _open_private_append(os.path.join(STATE_DIR, ".settings.lock")) as settings_lock:
+            fcntl.flock(settings_lock, fcntl.LOCK_EX)
+            current = {**DEFAULTS, **_read_config_file()}
+            current["listen_port"] = new_port
+            saved = save_cfg(current, strict_tz=True)
+
+        restarted = False
+        if was_running and new_port != old_port:
+            with redirect_stdout(io.StringIO()) as output:
+                if was_via_launchd:
+                    rc = cmd_autostart(saved, True)
+                else:
+                    rc = cmd_down(cfg)
+                    if rc == 0:
+                        rc = cmd_up(saved, force=True)
+            if rc != 0:
+                detail = output.getvalue().strip()
+                raise ValueError("端口已保存，但重启通道失败" + (f"：{detail}" if detail else ""))
+            restarted = True
+
+        synced = _sync_guard_after_config_change(saved, guard_running=guard_running)
+        browser_restart = client_evidence.browser_restart_required(sys.modules[__name__], saved)
+        out = {
+            "ok": True,
+            "previous_port": old_port,
+            "listen_host": bind_host,
+            "listen_port": new_port,
+            "listen": f"{bind_host}:{new_port}",
+            "restarted": restarted,
+            "guard_synced": synced,
+            "browser_restart_required": browser_restart,
+        }
+        if as_json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            print(f"已更换通道端口：{bind_host}:{old_port} → {bind_host}:{new_port}")
+            if restarted:
+                print("已平滑重启后台专属通道")
+            if browser_restart:
+                print("请重启专属浏览器以应用新端口")
+        return 0
+    except (OSError, ValueError) as exc:
+        if as_json:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        else:
+            print(f"更换端口失败：{exc}", file=sys.stderr)
+        return 1
+
+
 def cmd_setup(cfg, action):
     result = {"ok": False}
     try:
@@ -3095,6 +3533,8 @@ def cmd_setup(cfg, action):
                 if not checked["ok"]:
                     raise ValueError("；".join(checked["reasons"]))
                 if action == "save":
+                    if not os.path.exists(CFG_PATH) and "listen_port" not in payload:
+                        candidate["listen_port"] = pick_random_port(candidate)
                     if secret is None:
                         save_cfg(candidate, strict_tz=True)
                     else:
@@ -3126,7 +3566,21 @@ def main():
     ap = argparse.ArgumentParser(prog="channel.py", description="Claude 专属通道（mihomo 版）")
     sub = ap.add_subparsers(dest="cmd")
     sub.add_parser("setup").add_argument("action", choices=["current", "discover", "verify", "save"])
-    sub.add_parser("timezone").add_argument("zone")
+    tz_p = sub.add_parser("timezone", help="查看或设置通道时区与自动对齐模式")
+    tz_p.add_argument("zone", nargs="?", default=None, help="IANA 时区（如 America/New_York）或 auto")
+    tz_p.add_argument("--mode", choices=TZ_MODES, default=None)
+    tz_p.add_argument("--json", action="store_true")
+    port_p = sub.add_parser("port", help="查看或更换本机通道监听端口")
+    port_grp = port_p.add_mutually_exclusive_group()
+    port_grp.add_argument("--randomize", action="store_true", help="在 30000-59999 随机分配空闲高位端口")
+    port_grp.add_argument("--set", dest="set_port", type=int, default=None, help="手动指定本机端口（1024-65535）")
+    port_p.add_argument("--json", action="store_true")
+    sub.add_parser("profile").add_argument("level", choices=project_permissions.PROFILES)
+    sub.add_parser("bridge-policy").add_argument("policy", choices=("allow", "restricted"))
+    browser = sub.add_parser("browser-record")
+    browser.add_argument("pid", type=int)
+    browser.add_argument("timezone")
+    browser.add_argument("port", type=int)
     grants = sub.add_parser("permissions", help="管理项目的 CLI / IDE 沙盒权限")
     grant_actions = grants.add_subparsers(dest="action", required=True)
     grant_actions.add_parser("list")
@@ -3142,7 +3596,7 @@ def main():
     diagnostics.add_argument("--json", action="store_true")
     evidence = sub.add_parser("evidence", help="查看客户端连接记录、运行组件和项目的实际沙盒规则")
     evidence.add_argument("--project", help="检查指定项目；默认使用已存在的 ~/ClaudeWorkspace")
-    evidence.add_argument("--profile", choices=("paranoid", "strict", "daily", "off"), default="paranoid")
+    evidence.add_argument("--profile", choices=("paranoid", "strict", "daily", "off"), default=None)
     evidence.add_argument("--json", action="store_true")
     override_p = sub.add_parser("override", help="生成 Mihomo / Clash 防分裂覆写规则（YAML / JS / JSON）")
     override_p.add_argument("--format", choices=["yaml", "js", "json"], default="yaml")
@@ -3161,7 +3615,7 @@ def main():
     report_p.add_argument("--markdown", action="store_true")
     report_p.add_argument("--json", action="store_true")
     report_p.add_argument("--project", default=None)
-    report_p.add_argument("--profile", choices=("paranoid", "strict", "daily", "off"), default="paranoid")
+    report_p.add_argument("--profile", choices=("paranoid", "strict", "daily", "off"), default=None)
     report_p.add_argument("--cached-checks", action="store_true")
 
     upd_p = sub.add_parser("check-update", help="只读检查 GitHub Release 最新版本（6h 缓存）")
@@ -3199,17 +3653,60 @@ def main():
         if name == "autostart":
             p.add_argument("state", choices=["on", "off"])
         if name == "sandbox":
-            p.add_argument("--profile", choices=["daily", "strict", "paranoid"], default="paranoid")
+            p.add_argument("--profile", choices=["daily", "strict", "paranoid"], default=None)
             p.add_argument("--no-verify", action="store_true")
             p.add_argument("argv", nargs=argparse.REMAINDER)
         if name == "sandbox-test":
-            p.add_argument("profile", nargs="?", choices=["daily", "strict", "paranoid"], default="paranoid")
+            p.add_argument("profile", nargs="?", choices=["daily", "strict", "paranoid"], default=None)
     a = ap.parse_args()
     cfg = load_cfg()
-    if a.cmd == "timezone":
+    if hasattr(a, "profile") and a.profile is None:
+        a.profile = project_permissions.profile_name(cfg)
+    if a.cmd == "browser-record":
         try:
-            current = {**DEFAULTS, **_read_config_file(), "tz": a.zone}
-            save_cfg(current, strict_tz=True)
+            client_evidence.record_browser(sys.modules[__name__], a.pid, a.timezone, a.port)
+            return 0
+        except (ValueError, OSError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+    if a.cmd == "port":
+        return cmd_port(cfg, randomize=a.randomize, set_port=a.set_port, as_json=a.json)
+    if a.cmd in ("timezone", "profile", "bridge-policy"):
+        if a.cmd == "timezone" and a.zone is None and a.mode is None:
+            info = resolve_tz(cfg)
+            if a.json:
+                print(json.dumps({"ok": True, **info}, ensure_ascii=False, indent=2))
+            else:
+                mode_label = "自动跟随出口" if info["tz_mode"] == "auto" else "手动指定"
+                print(f"当前生效时区：{info['tz']}（{mode_label}，保存时区 {info['saved_tz']}）")
+                if info["colo"]:
+                    print(f"当前出口地区：{info['colo']} → {info['colo_tz'] or '未映射'}")
+                if info["tz_mismatch"]:
+                    print(f"⚠️ 时区错位提示：手动时区与出口 {info['colo']} 推断时区不一致")
+            return 0
+        try:
+            _ensure_private_dir(STATE_DIR)
+            with _open_private_append(os.path.join(STATE_DIR, ".settings.lock")) as settings_lock:
+                fcntl.flock(settings_lock, fcntl.LOCK_EX)
+                current = {**DEFAULTS, **_read_config_file()}
+                if a.cmd == "profile":
+                    current["sandbox_profile"] = a.level
+                elif a.cmd == "bridge-policy":
+                    current["bridge_allow_third_party"] = a.policy == "allow"
+                else:
+                    zone = a.zone
+                    mode = a.mode
+                    if isinstance(zone, str) and zone.strip().lower() == "auto":
+                        current["tz_mode"] = "auto"
+                    else:
+                        if zone is not None:
+                            current["tz"] = zone
+                            current["tz_mode"] = mode or "manual"
+                        elif mode is not None:
+                            current["tz_mode"] = mode
+                saved = save_cfg(current, strict_tz=True)
+            if a.cmd == "timezone":
+                _sync_guard_after_config_change(saved, guard_running=bool(_launchd_pid(GUARD_LABEL)))
         except (OSError, ValueError) as exc:
             print(str(exc), file=sys.stderr)
             return 1

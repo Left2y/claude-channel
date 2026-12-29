@@ -21,7 +21,7 @@ import sys
 import tempfile
 
 HOME = os.path.expanduser("~")
-# 所有档位均限制 IP 出站；strict/paranoid 额外保护凭据。
+# 所有档位均保护凭据。
 PROFILE = (sys.argv[1] if len(sys.argv) > 1 else "strict").strip()
 STRICT = PROFILE in ("strict", "paranoid")
 results = []
@@ -119,16 +119,19 @@ check("nvram -p", lambda: need_output(["/usr/sbin/nvram", "-p"]), "block")
 
 # ── 凭据与通道保护 ─────────────────────────────────────────
 check("读 ~/.ssh/config", lambda: read_file(os.path.join(HOME, ".ssh/config")),
-      "block" if STRICT else "open")
+      "block")
 check("读 ~/Library/Cookies", lambda: listdir(os.path.join(HOME, "Library/Cookies")),
-      "block" if STRICT else "open")
+      "block")
 check("读通道配置目录", lambda: listdir(os.path.join(HOME, ".config/alma/claude-channel")), "block")
 check("钥匙串目录隔离", lambda: listdir(os.path.join(HOME, "Library/Keychains")),
-      "block" if PROFILE == "paranoid" else "open")
+      "block")
+check("读 /etc/localtime", lambda: read_file("/etc/localtime"), "block")
+check("读 /private/etc/localtime", lambda: read_file("/private/etc/localtime"), "block")
+check("读 /usr/share/zoneinfo", lambda: read_file("/usr/share/zoneinfo/America/New_York"), "open")
 
 # ── 日常目录 ──────────────────────────────────────────────
 check("列 ~/Desktop", lambda: listdir(os.path.join(HOME, "Desktop")),
-      "block" if PROFILE == "paranoid" else "open")
+      "open")
 check("列 ~/Documents", lambda: listdir(os.path.join(HOME, "Documents")), "open")
 check("写临时目录", write_temp, "open")
 

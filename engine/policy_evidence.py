@@ -34,7 +34,7 @@ def _paths(core, level):
         raise ValueError('未知沙盒档位')
     baseline = Path(core.PROFILE_DIR) / f'claude_{level}.sb'
     installed = Path(core.GUARD_DIR) / permissions.PROFILE_NAME
-    return (installed if level == 'paranoid' and installed.is_file() else baseline), baseline
+    return (installed if permissions.installed_level(installed) == level else baseline), baseline
 
 
 def _origin(core):

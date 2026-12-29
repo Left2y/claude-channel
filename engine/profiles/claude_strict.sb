@@ -52,9 +52,32 @@
   (subpath (string-append (param "HOME_DIR") "/Library/Cookies"))
   (subpath (string-append (param "HOME_DIR") "/Library/Messages"))
   (subpath (string-append (param "HOME_DIR") "/Library/Safari"))
+  (subpath (string-append (param "HOME_DIR") "/Library/Containers/com.apple.Safari"))
+  (subpath (string-append (param "HOME_DIR") "/Library/Application Support/Arc"))
+  (subpath (string-append (param "HOME_DIR") "/Library/Application Support/BraveSoftware"))
+  (subpath (string-append (param "HOME_DIR") "/Library/Application Support/Microsoft Edge"))
+  (subpath (string-append (param "HOME_DIR") "/Library/Application Support/Firefox"))
   (subpath (string-append (param "HOME_DIR") "/Library/Application Support/Google/Chrome")))
 (deny file-write*
   (subpath (string-append (param "HOME_DIR") "/.local/share/claude-channel")))
+
+(deny file-read* file-write*
+  (subpath (string-append (param "HOME_DIR") "/Library/Keychains")))
+(allow file-read-metadata file-write*
+  (literal (string-append (param "HOME_DIR") "/Library/Keychains")))
+(allow file-read* file-write*
+  (literal (string-append (param "HOME_DIR") "/Library/Keychains/login.keychain-db"))
+  (require-all
+    (subpath (string-append (param "HOME_DIR") "/Library/Keychains"))
+    (regex #"/Library/Keychains/([.]fl[0-9A-Fa-f]+|lck~login[.]keychain-db|login[.]keychain-db([.][-A-Za-z0-9_]+)?)$")))
+(deny file-write* (literal (string-append (param "HOME_DIR") "/.claude/settings.json")))
+
+(allow file-read*
+  (subpath "/usr/share/zoneinfo")
+  (subpath "/private/var/db/timezone"))
+(deny file-read*
+  (literal "/private/etc/localtime")
+  (literal "/etc/localtime"))
 
 ; ── 4. 出网：仅放行专属通道代理端口与系统解析套接字 ─────────────────────
 (deny network-outbound)

@@ -132,7 +132,7 @@ struct UsageLogsView: View {
         let badge: (String, Color) = {
             if hasUpdate, let latest = info?.latestVersion { return ("新版本 \(latest)", Brand.blue) }
             if info?.ok == true { return ("已是最新", Brand.green) }
-            return (appVersionLabel ?? "v3.40", .secondary)
+            return (appVersionLabel ?? "v3.50", .secondary)
         }()
         let releaseURL: URL? = {
             guard let raw = info?.releaseUrl,
@@ -151,7 +151,7 @@ struct UsageLogsView: View {
                 let cacheTag = info.cached == true ? " · 6h 缓存" : ""
                 let note = (info.releaseNotes ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let summary = note.isEmpty ? "" : "\n更新摘要：\(String(note.prefix(240)))"
-                return "当前 \(appVersionLabel ?? "v3.40") · GitHub 最新 \(latest)\(cacheTag)。仅展示发布说明与链接，不自动静默安装。\(summary)"
+                return "当前 \(appVersionLabel ?? "v3.50") · GitHub 最新 \(latest)\(cacheTag)。仅展示发布说明与链接，不自动静默安装。\(summary)"
             }
             return "只读请求 GitHub Releases API（本地缓存 6 小时），仅展示最新版本说明与下载页面，不自动安装。"
         }()

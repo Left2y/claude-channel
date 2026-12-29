@@ -22,6 +22,14 @@ struct NodeBindView: View {
         ChannelStore.isValidTimezone(currentTZ)
     }
 
+    private var isAutoTZ: Bool {
+        store.status?.isAutoTimezone ?? true
+    }
+
+    private var currentPort: Int {
+        store.status?.effectiveListenPort ?? 10808
+    }
+
     private var currentTZLabel: String {
         guard isCurrentTZValid else { return "无效时区" }
         return tzOptions.first(where: { $0.tz == currentTZ })?.label ?? currentTZ
@@ -129,39 +137,88 @@ struct NodeBindView: View {
                 .overlay(RoundedRectangle(cornerRadius: 12).stroke(Brand.cardBorder))
 
                 // 时区对齐卡
+                let tzBadgeText = isCurrentTZValid
+                    ? "\(isAutoTZ ? "自动" : "手动") · \(currentTZLabel)"
+                    : "无效时区"
+                let tzBadgeColor = !isCurrentTZValid ? Brand.red : (store.status?.tzMismatch == true ? Brand.orange : Brand.blue)
                 PaneCard(
                     icon: "clock.badge.checkmark",
-                    iconTint: isCurrentTZValid ? Brand.blue : Brand.red,
+                    iconTint: tzBadgeColor,
                     title: "通道出口时区对齐",
-                    badge: (currentTZLabel, isCurrentTZValid ? Brand.blue : Brand.red),
-                    desc: "选择通道中新启动进程使用的时区。右侧按钮可在管理员授权后修改 macOS 系统时区。"
+                    badge: (tzBadgeText, tzBadgeColor),
+                    desc: "默认根据出口地区（colo）自动对齐时区，也可手动指定。右侧按钮可在管理员授权后修改 macOS 系统时区。"
                 ) {
-                    HStack(spacing: 6) {
-                        ForEach(tzOptions, id: \.tz) { opt in
-                            let selected = (currentTZ == opt.tz)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 6) {
                             Button {
-                                store.setTimezone(opt.tz, label: opt.label)
+                                store.setTimezoneModeAuto()
                             } label: {
                                 HStack(spacing: 4) {
-                                    if selected {
+                                    if isAutoTZ {
                                         Image(systemName: "checkmark").font(.system(size: 9.5, weight: .bold))
                                     }
-                                    Text(opt.label).font(.system(size: 11, weight: selected ? .semibold : .regular))
+                                    Text("自动跟随出口").font(.system(size: 11, weight: isAutoTZ ? .semibold : .regular))
                                 }
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 5)
                                 .background(
                                     RoundedRectangle(cornerRadius: 7)
-                                        .fill(selected ? Brand.accent : Color(nsColor: .windowBackgroundColor))
+                                        .fill(isAutoTZ ? Brand.accent : Color(nsColor: .windowBackgroundColor))
                                 )
-                                .foregroundColor(selected ? .white : .primary)
+                                .foregroundColor(isAutoTZ ? .white : .primary)
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 7)
-                                        .stroke(selected ? Brand.accent : Brand.cardBorder)
+                                        .stroke(isAutoTZ ? Brand.accent : Brand.cardBorder)
                                 )
                             }
                             .buttonStyle(.plain)
                             .disabled(store.isRunning("set_tz"))
+
+                            ForEach(tzOptions, id: \.tz) { opt in
+                                let selected = !isAutoTZ && (currentTZ == opt.tz)
+                                Button {
+                                    store.setTimezone(opt.tz, label: opt.label)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        if selected {
+                                            Image(systemName: "checkmark").font(.system(size: 9.5, weight: .bold))
+                                        }
+                                        Text(opt.label).font(.system(size: 11, weight: selected ? .semibold : .regular))
+                                    }
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 7)
+                                            .fill(selected ? Brand.accent : Color(nsColor: .windowBackgroundColor))
+                                    )
+                                    .foregroundColor(selected ? .white : .primary)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 7)
+                                            .stroke(selected ? Brand.accent : Brand.cardBorder)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(store.isRunning("set_tz"))
+                            }
+                        }
+
+                        if store.status?.tzMismatch == true,
+                           let colo = store.status?.colo, !colo.isEmpty,
+                           let inferred = store.status?.coloTz, !inferred.isEmpty {
+                            Label(
+                                "当前手动时区（\(currentTZ)）与出口 \(colo) 推断时区（\(inferred)）不一致。",
+                                systemImage: "exclamationmark.triangle.fill"
+                            )
+                            .font(.system(size: 11))
+                            .foregroundColor(Brand.orange)
+                        } else if isAutoTZ, isCurrentTZValid {
+                            let colo = store.status?.colo ?? ""
+                            let sourceHint = colo.isEmpty
+                                ? "暂未获取出口地区，当前回退默认时区"
+                                : "已按出口 \(colo) 自动解析"
+                            Text("当前生效时区：\(currentTZ)（\(sourceHint)）")
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
                         }
                     }
                 } action: {
@@ -176,6 +233,33 @@ struct NodeBindView: View {
                     ) {
                         guard isCurrentTZValid else { return }
                         confirmSysTz = true
+                    }
+                }
+
+                // 本机回环监听端口卡
+                let isLegacyPort = currentPort == 10808
+                PaneCard(
+                    icon: "network",
+                    iconTint: isLegacyPort ? Brand.orange : Brand.green,
+                    title: "本机通道监听端口",
+                    badge: (isLegacyPort ? "旧版默认 10808" : "高位端口 \(currentPort)", isLegacyPort ? Brand.orange : Brand.green),
+                    desc: "全新初始化默认在 30000–59999 挑选空闲高位回环端口，避免与其他本地软件冲突。更换后自动平滑重启通道并同步守护配置。"
+                ) {
+                    Text("当前监听：\(store.status?.listen ?? "127.0.0.1:\(currentPort)")")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(.secondary)
+                } action: {
+                    ActionButton(
+                        store: store,
+                        actionId: "randomize_port",
+                        title: "随机更换高位端口",
+                        runningTitle: "更换中…",
+                        doneTitle: "已更换",
+                        icon: "shuffle",
+                        prominent: isLegacyPort,
+                        controlSize: .small
+                    ) {
+                        store.randomizePort()
                     }
                 }
             }

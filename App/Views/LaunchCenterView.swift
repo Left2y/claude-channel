@@ -12,7 +12,12 @@ struct LaunchCenterView: View {
 
     private var tzShort: String {
         guard let tz = store.status?.validatedTimezone else { return "无效时区" }
-        return tz.replacingOccurrences(of: "America/", with: "US / ")
+        let mode = store.status?.isAutoTimezone == true ? "自动" : "手动"
+        return "\(mode) · \(tz.replacingOccurrences(of: "America/", with: "US / "))"
+    }
+
+    private var currentPort: Int {
+        store.status?.effectiveListenPort ?? 10808
     }
 
     var body: some View {
@@ -22,6 +27,14 @@ struct LaunchCenterView: View {
                     setupEntry
                 } else if !isUnlocked {
                     lockBanner
+                }
+
+                if store.status?.browserRestartRequired == true {
+                    browserRestartBanner
+                }
+
+                if store.status?.tzMismatch == true {
+                    tzMismatchBanner
                 }
 
                 if store.status?.exitHistory != nil || store.status?.resetSnapshot?.activeSnapshot == true {
@@ -155,6 +168,34 @@ struct LaunchCenterView: View {
                         }
                     }
 
+                    HStack(spacing: 10) {
+                        serviceSwitchTile(
+                            title: "允许第三方 MCP 访问公网",
+                            subtitle: store.bridgeAllowThirdParty
+                                ? "允许访问未列入保护范围的域名"
+                                : "仅允许受保护域名",
+                            active: store.bridgeAllowThirdParty,
+                            actionId: "bridge_policy",
+                            buttonTitle: store.bridgeAllowThirdParty ? "关闭访问" : "允许访问",
+                            runningTitle: "更新中…"
+                        ) {
+                            store.bridgeAllowThirdParty.toggle()
+                        }
+
+                        serviceSwitchTile(
+                            title: "本机通道监听端口",
+                            subtitle: currentPort == 10808
+                                ? "10808（旧版默认，建议随机高位）"
+                                : "高位回环端口 \(currentPort)",
+                            active: currentPort != 10808,
+                            actionId: "randomize_port",
+                            buttonTitle: "随机换端口",
+                            runningTitle: "更换中…"
+                        ) {
+                            store.randomizePort()
+                        }
+                    }
+
                     Divider()
 
                     HStack(spacing: 10) {
@@ -162,7 +203,7 @@ struct LaunchCenterView: View {
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundColor(.secondary)
                         Picker("", selection: $store.sandbox) {
-                            Text("关闭").tag("off")
+                            Text("关闭（手动）").tag("off")
                             Text("零打扰").tag("daily")
                             Text("通道锁定").tag("strict")
                             Text("全量隔离").tag("paranoid")
@@ -170,6 +211,7 @@ struct LaunchCenterView: View {
                         .pickerStyle(.segmented)
                         .labelsHidden()
                         .frame(maxWidth: 280)
+                        .disabled(store.isRunning("set_profile"))
 
                         Spacer()
 
@@ -182,6 +224,11 @@ struct LaunchCenterView: View {
                         .tint(Brand.accent)
                         .keyboardShortcut(.defaultAction)
                         .disabled(!isUnlocked || store.isRunning("open_code"))
+                    }
+                    if store.sandbox == "off" {
+                        Text("守护档位：\(sandboxTitle(store.daemonSandboxProfile))")
+                            .font(.system(size: 12))
+                            .foregroundColor(.secondary)
                     }
                 }
                 .padding(14)
@@ -223,6 +270,61 @@ struct LaunchCenterView: View {
         .padding(13)
         .background(RoundedRectangle(cornerRadius: 12).fill(Brand.cardBg))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(Brand.cardBorder))
+    }
+
+    private var tzMismatchBanner: some View {
+        let current = store.status?.validatedTimezone ?? ""
+        let colo = store.status?.colo ?? ""
+        let inferred = store.status?.coloTz ?? ""
+        return HStack(alignment: .center, spacing: 12) {
+            Image(systemName: "clock.badge.exclamationmark.fill")
+                .foregroundColor(Brand.orange)
+                .font(.system(size: 18))
+            VStack(alignment: .leading, spacing: 3) {
+                Text("手动时区与出口地区不一致")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(Brand.orange)
+                Text("当前手动时区 \(current) 与出口 \(colo) 推断时区 \(inferred) 不一致，可切换为自动跟随出口地区。")
+                    .font(.system(size: 12))
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            ActionButton(
+                store: store,
+                actionId: "set_tz",
+                title: "切为自动对齐",
+                runningTitle: "切换中…",
+                prominent: false,
+                controlSize: .small
+            ) {
+                store.setTimezoneModeAuto()
+            }
+        }
+        .padding(13)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Brand.orange.opacity(0.06)))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Brand.orange.opacity(0.25), lineWidth: 0.5))
+    }
+
+    private var browserRestartBanner: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Image(systemName: "arrow.clockwise.circle.fill")
+                .foregroundColor(Brand.orange)
+                .font(.system(size: 18))
+            VStack(alignment: .leading, spacing: 3) {
+                Text("专用浏览器需要重启")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(Brand.orange)
+                Text("通道端口或时区已变更，请退出专用浏览器应用后重新启动。")
+                    .font(.system(size: 12))
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+        }
+        .padding(13)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Brand.orange.opacity(0.06)))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Brand.orange.opacity(0.25), lineWidth: 0.5))
     }
 
     private var lockBanner: some View {
@@ -289,7 +391,7 @@ struct LaunchCenterView: View {
             PulseDot(color: active ? Brand.green : .gray.opacity(0.55), active: active)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.system(size: 12, weight: .semibold))
-                Text(subtitle).font(.system(size: 10.5)).foregroundColor(.secondary).lineLimit(1)
+                Text(subtitle).font(.system(size: 12)).foregroundColor(.secondary).lineLimit(1)
             }
             Spacer(minLength: 6)
             ActionButton(
@@ -307,5 +409,15 @@ struct LaunchCenterView: View {
         .frame(maxWidth: .infinity)
         .background(RoundedRectangle(cornerRadius: 9).fill(Color(nsColor: .windowBackgroundColor).opacity(0.55)))
         .overlay(RoundedRectangle(cornerRadius: 9).stroke(active ? Brand.green.opacity(0.25) : Brand.cardBorder))
+    }
+
+    private func sandboxTitle(_ profile: String) -> String {
+        switch profile {
+        case "paranoid": return "全量隔离"
+        case "strict": return "通道锁定"
+        case "daily": return "零打扰"
+        case "off": return "关闭（手动）"
+        default: return "未知"
+        }
     }
 }

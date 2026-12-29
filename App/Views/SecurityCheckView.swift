@@ -4,6 +4,10 @@ struct SecurityCheckView: View {
     @ObservedObject var store: ChannelStore
     @State private var section: SecuritySection = .policy
 
+    private var reportProfile: String {
+        store.sandbox == "off" ? store.daemonSandboxProfile : store.sandbox
+    }
+
     private var okCount: Int {
         store.checks.filter { $0.state == "ok" }.count
     }
@@ -43,7 +47,7 @@ struct SecurityCheckView: View {
                     icon: "doc.on.clipboard",
                     controlSize: .small
                 ) {
-                    store.copyDiagnosticReport(profile: store.sandbox)
+                    store.copyDiagnosticReport(profile: reportProfile)
                 }
             }
             .padding(.horizontal, 22)

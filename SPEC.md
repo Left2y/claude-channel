@@ -66,7 +66,7 @@ else:
 
 ```
 ~/.config/alma/claude-channel/
-  config.json          # group / bound_node / bound_ip / listen_port / upstream / tz / lang / sandbox_profile
+  config.json          # group / bound_node / bound_ip / listen_port / upstream / tz / tz_mode / lang / sandbox_profile / bridge_allow_third_party
   .controller_secret   # 按 HTTP 控制端点保存密钥，文件 0600、目录 0700
 ~/.local/share/claude-channel/
   status.json          # 原版契约：{unlocked, masked_outbound, updated_at}
@@ -87,7 +87,7 @@ LaunchAgent `app.alma.claude-channel-guard` 使用已探测的 Python 运行守�
 - 状态灯 + 标题「Claude 专属通道」
 - 通道状态：`住宅专线 · 通道可用` / `通道未启动` / `已拦截 · 非住宅出口`
 
-### 七项核验
+### 八项核验
 1. **桌面端沙盒** — 指定用户目录并编译桌面规则 `claude_desktop.sb`，另行报告桌面应用安装状态。
 2. **IDE 沙盒** — 在规则内启动短生命周期探针检查隔离效果。
 3. **更新沙盒** — 实际编译 `claude_updater.sb`。
@@ -95,6 +95,7 @@ LaunchAgent `app.alma.claude-channel-guard` 使用已探测的 Python 运行守�
 5. **Stripe 收银台链路** — `js.stripe.com/v3/` 经通道可达
 6. **遥测阻断（Sentry / Statsig / Segment）** — 检查 mihomo 规则是否含 6 个遥测域名的 REJECT
 7. **CLI + IDE 已接管** — `claude` 软链指向我们的包装器 + `settings.json` 已注入
+8. **本地访问与通道策略** — 显示档位、第三方访问范围、监听端口与时区模式，报告守护规则不一致、手动时区跨区错位、专属浏览器需重启等状态。
 
 每项：`✓ 正常` / `⚠ 部分` / `✗ 异常` + 一行说明，可点「重新核验」。
 
@@ -103,9 +104,11 @@ LaunchAgent `app.alma.claude-channel-guard` 使用已探测的 Python 运行守�
 - 当前出口：`IP（v4/v6）  US / COLO`，显示是否等于绑定
 - 通道监听状态 + 「启动 / 停止」
 
-### 时区
-- 美东/美中/美山/美西 → 保存已通过系统时区库校验的 `config.json.tz`，作用于通道内进程。
+### 时区与监听端口
+- `tz_mode` 支持 `auto`（默认，根据出口 `colo` 自动解析北美及常见地区 IANA 时区，未知时回退保存的 `tz`）与 `manual`（手动指定美东/美中/美山/美西等有效 IANA 时区，与出口 `colo` 跨区不一致时在状态、核验与面板提示）。
+- 五套 Seatbelt 规则均拒绝直接读取 `/private/etc/localtime` 与 `/etc/localtime`，并保留 `/usr/share/zoneinfo` 与 `/private/var/db/timezone` 只读访问；守护向 `~/.claude/settings.json` 与终端导出命令同步注入 `TZ`、`LANG`、`LC_ALL`，停用守护及 `repair` 时完整还原。
 - 「同步到 macOS 系统时区」会验证所选标识，经系统管理员授权后调用 `systemsetup -settimezone`。
+- 全新初始化在 `30000–59999` 随机分配空闲且不在保留列表中的回环端口（已有 `config.json` 升级保持原端口）；支持 `port [--randomize | --set <1024-65535>]` 与面板一键随机更换高位端口，自动平滑重启运行中通道桥并同步守护配置与 `settings.json`。
 
 ### 清理（原版三档，全部二次确认）
 - 网页安全版数据（Chrome profile 目录）
@@ -133,7 +136,7 @@ LaunchAgent `app.alma.claude-channel-guard` 使用已探测的 Python 运行守�
    写 `false` + 生成 `lock.flag` + kill 匹配进程
 3. `claude_cli_sandbox.sh`：`lock.flag` 存在时拒绝启动并打印原版风格中文提示；不存在时能 exec 真实 claude
 4. `swiftc -parse-as-library -O -target arm64-apple-macos13.0` 编译通过
-5. `--selftest` 参数能无界面打印七项核验结果
+5. `--selftest` 参数能无界面打印八项核验结果
 
 ---
 
@@ -152,7 +155,7 @@ LaunchAgent `app.alma.claude-channel-guard` 使用已探测的 Python 运行守�
 - Clash Party 特权服务模式会以 root 身份运行 Mihomo。连接此类 Unix 控制器时，应用匹配当前用户专属的套接字名，并在发送请求前核对内核报告的对端 UID、PID 以及同一 Clash Party 安装包内的核心路径。
 - 需要规则模式、回环混合代理端口和一个可以手动选择实际节点的策略组。应用保存控制端点、端口与绑定，在受项目沙盒保护的 `.controller_secret` 中按端点保存 HTTP 控制密钥。升级时支持读取旧版钥匙串凭据。
 - 保存前，向导核验 `claude.ai`、`api.anthropic.com`、`js.stripe.com` 三条实际连接的策略组和最终节点，并检查 `claude.ai` 的美国出口。节点名称只用于推荐。控制器断开或节点变化时，桥关闭已有隧道并拒绝新连接，恢复后重新核验。
-- 请求经 `10808` 进入桥后，桥等待 Mihomo 报告上游连接的代理链。代理链缺失或不经过绑定策略组与节点时，桥拒绝转发上层数据。保护范围是经本桥的流量。
+- 受保护目标的请求经 `10808` 进入桥后，桥等待 Mihomo 报告上游连接的代理链。代理链缺失或不经过绑定策略组与节点时，桥拒绝转发上层数据。保护范围是经本桥的流量。
 - 保存设置会启动专属通道。CLI / IDE 接管仍由用户开启「IP 防漏守护」。v3.0 已开启守护的用户升级时，通过界面重新启用一次以更新守护资源。
 
 ## 8. v3.1.1 规则监控修正
@@ -191,8 +194,8 @@ LaunchAgent `app.alma.claude-channel-guard` 使用已探测的 Python 运行守�
 
 ## 12. v3.3.0 保护范围与运行证据
 
-- 「安全自检」提供规则与目录、客户端连接、组件版本和原有七项核验。`python3 -B engine/channel.py evidence --json` 读取当前快照。指定 `--project <目录>` 可核对另一个项目；没有默认工作区时仍可读取组件与连接记录。
-- CLI / IDE 目录权限针对新启动的规则探针。「规则与目录」默认使用守护 CLI / IDE 全量隔离规则，也可选择启动中心当前档位。CLI 支持 `--profile paranoid|strict|daily|off`。项目诊断查看守护档位，已有会话保留启动时的规则。
+- 「安全自检」提供规则与目录、客户端连接、组件版本和八项核验。`python3 -B engine/channel.py evidence --json` 读取当前快照。指定 `--project <目录>` 可核对另一个项目；没有默认工作区时仍可读取组件与连接记录。
+- CLI / IDE 目录权限针对新启动的规则探针。「规则与目录」默认使用守护 CLI / IDE 所选档位，也可选择启动中心当前档位。CLI 支持 `--profile paranoid|strict|daily|off`。项目诊断查看守护档位，已有会话保留启动时的规则。
 - 客户端记录按 Claude Code / IDE、专用 Chrome 和 Claude Desktop 分开显示。桥在核对绑定策略组、节点并收到上游连接成功响应后，通过连接归属和客户端签名识别访问 `claude.ai` 或 `api.anthropic.com` 的 HTTPS 隧道。读取报告时，同一桥进程和配置下最近 5 分钟的有效样本显示为近期观测，其余已保存样本显示为历史。短连接可能在归属核验前结束，没有证据时保留未观测状态。每种客户端只保存一个采样时间及匹配所需字段，不记录目的 URL、请求正文或出口 IP。
 - 组件页核对应用包、已安装副本和活动服务。旧服务没有可核对的运行标识时显示未知；更新 App 后仍需关注当前用户守护与后台桥实际使用的版本。
 
@@ -222,3 +225,11 @@ LaunchAgent `app.alma.claude-channel-guard` 使用已探测的 Python 运行守�
 - **废纸篓清理与轻量 Release 检查（`DataWipeView.swift`、`engine/update_check.py`）**：
   - 数据清理默认使用 `FileManager.default.trashItem` 移至 macOS 系统废纸篓（清空前可恢复），同时保留明确二次确认的永久删除选项；清理前自动写入 `pre_reset_exits.json`。
   - CLI `check-update [--force] [--json]` 与「使用指南」更新卡只读查询 `https://api.github.com/repos/Left2y/claude-channel/releases/latest`（本地 `0600` 缓存 6 小时），仅展示最新版本说明与 Release 链接，绝不自动静默安装。
+
+## 16. v3.50 候选版的本地访问和路由
+
+- `profile daily|strict|paranoid` 保存 `sandbox_profile`，缺省为 `strict`。守护刷新 `claude_code_ide.sb`，在项目授权后导入 `guard-network.sb`。系统启动代理使用固定服务名，独立测试目录的状态查询不报告正式实例。
+- 从 Mihomo 的 `/configs` 读取 HTTP、SOCKS、混合、重定向和透明代理监听端口，合并已知代理端口及控制器端口。仅在取得监听信息后，日常两档才放开其余本地 TCP。专属桥端口继续可用。既有进程需要重启才会采用新的 Seatbelt 规则。
+- `bridge-policy allow|restricted` 写入布尔值 `bridge_allow_third_party`，缺省为真。HTTP、CONNECT 和 SOCKS5 共用 `bridge_policy.py`。域名先转为小写 ASCII，IPv4 映射地址还原成 IPv4。拒绝本地名称、私网地址、异常数字表示和遥测表中的域名。受保护目标沿用规则预检与真实连接核验。其他公网目标仅在允许第三方且通道健康时交给 Mihomo。上游 DNS 的最终解析地址不在拨号前可见。
+- `browser-launch.json` 保存经进程路径和专属配置目录核对的 Chrome 启动记录，以 PID 和进程启动时间识别同一实例。`status --json` 返回 `browser_restart_required`、`sandbox_profile` 和 `bridge_allow_third_party`。未运行的浏览器或被复用的 PID 不触发提示。
+- `paranoid` 和桌面规则允许截图目录读取及 npx、uv、Bun、pnpm 的指定缓存读写。自定义截图路径先解析符号链接，再检查目录归属。原生 `claude-pasteboard` 读取 PNG 或转换 TIFF。写入只允许在临时目录独占创建 PNG 文件，拒绝覆盖文件或通过符号链接写入。未匹配的脚本沿用系统 AppleScript 权限。

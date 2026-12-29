@@ -214,16 +214,34 @@ final class ChannelStore: ObservableObject {
     @Published var doneActions: Set<String> = []
     @Published var toast: ToastMessage?
 
-    @Published var sandbox: String = UserDefaults.standard.string(forKey: "sandboxProfile") ?? "paranoid" {
-        didSet { UserDefaults.standard.set(sandbox, forKey: "sandboxProfile") }
+    @Published private(set) var daemonSandboxProfile: String = "strict"
+    @Published var sandbox: String = {
+        let value = UserDefaults.standard.string(forKey: "sandboxProfile") ?? "strict"
+        return ["off", "daily", "strict", "paranoid"].contains(value) ? value : "strict"
+    }() {
+        didSet {
+            UserDefaults.standard.set(sandbox, forKey: "sandboxProfile")
+            guard !syncingSandboxSelection, sandbox != "off",
+                  Self.sandboxProfiles.contains(sandbox) else { return }
+            setSandboxProfile(sandbox, previous: oldValue)
+        }
+    }
+    @Published var bridgeAllowThirdParty: Bool = true {
+        didSet {
+            guard !syncingBridgePolicy else { return }
+            setBridgePolicy(bridgeAllowThirdParty, previous: oldValue)
+        }
     }
 
     static let guardDir = NSString(string: "~/.local/share/claude-channel").expandingTildeInPath
     static let pythonMissingMessage = "请通过 Homebrew（brew install python）、python.org 或 Xcode Command Line Tools 安装 Python 3.9 或更新版本，然后点击「重新检测」。"
+    static let sandboxProfiles: Set<String> = ["strict", "daily", "paranoid"]
 
     private static let pythonLock = NSLock()
     private static var cachedPython: String?
     private static var searchedPython = false
+    private var syncingSandboxSelection = false
+    private var syncingBridgePolicy = false
 
     static func resolvePython3(recheck: Bool = false) -> String? {
         pythonLock.lock()
@@ -596,11 +614,35 @@ final class ChannelStore: ObservableObject {
             DispatchQueue.main.async {
                 if self.pythonPath != runtime { self.pythonPath = runtime }
                 self.status = parsed
+                if let parsed {
+                    self.applyStatusSettings(parsed)
+                }
                 self.readingStatus = false
                 if self.needsStatusRefresh {
                     self.needsStatusRefresh = false
                     self.refreshStatus()
                 }
+            }
+        }
+    }
+
+    private func applyStatusSettings(_ status: ChannelStatus) {
+        let profile = status.effectiveSandboxProfile
+        if !isRunning("set_profile") {
+            daemonSandboxProfile = profile
+            if sandbox != "off", sandbox != profile {
+                syncingSandboxSelection = true
+                sandbox = profile
+                syncingSandboxSelection = false
+            }
+        }
+
+        let allowThirdParty = status.bridgeAllowThirdParty ?? true
+        if !isRunning("bridge_policy") {
+            if bridgeAllowThirdParty != allowThirdParty {
+                syncingBridgePolicy = true
+                bridgeAllowThirdParty = allowThirdParty
+                syncingBridgePolicy = false
             }
         }
     }
@@ -772,6 +814,79 @@ final class ChannelStore: ObservableObject {
         }
     }
 
+    private func setSandboxProfile(_ profile: String, previous: String) {
+        let actionId = "set_profile"
+        guard Self.sandboxProfiles.contains(profile) else { return }
+        guard !activeActions.contains(actionId) else {
+            syncingSandboxSelection = true
+            sandbox = previous
+            syncingSandboxSelection = false
+            return
+        }
+        activeActions.insert(actionId)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = self.call(["profile", profile])
+            DispatchQueue.main.async {
+                self.activeActions.remove(actionId)
+                if result.code == 0 {
+                    self.daemonSandboxProfile = profile
+                    self.markDone(actionId)
+                    self.showToast(.success, "守护沙盒档位已更新")
+                    self.refreshStatus()
+                    return
+                }
+
+                self.syncingSandboxSelection = true
+                self.sandbox = previous
+                self.syncingSandboxSelection = false
+                let detail = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                self.showToast(
+                    .error,
+                    "守护沙盒档位未更新",
+                    detail: detail.isEmpty ? "命令返回退出码 \(result.code)" : String(detail.prefix(180))
+                )
+                self.refreshStatus()
+            }
+        }
+    }
+
+    private func setBridgePolicy(_ allowThirdParty: Bool, previous: Bool) {
+        let actionId = "bridge_policy"
+        guard !activeActions.contains(actionId) else {
+            syncingBridgePolicy = true
+            bridgeAllowThirdParty = previous
+            syncingBridgePolicy = false
+            return
+        }
+        activeActions.insert(actionId)
+        let policy = allowThirdParty ? "allow" : "restricted"
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = self.call(["bridge-policy", policy])
+            DispatchQueue.main.async {
+                self.activeActions.remove(actionId)
+                if result.code == 0 {
+                    self.markDone(actionId)
+                    self.showToast(.success, allowThirdParty
+                        ? "已允许第三方 MCP 访问公网"
+                        : "已限制第三方 MCP 仅访问受保护域名")
+                    self.refreshStatus()
+                    return
+                }
+
+                self.syncingBridgePolicy = true
+                self.bridgeAllowThirdParty = previous
+                self.syncingBridgePolicy = false
+                let detail = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                self.showToast(
+                    .error,
+                    "MCP 公网访问策略未更新",
+                    detail: detail.isEmpty ? "命令返回退出码 \(result.code)" : String(detail.prefix(180))
+                )
+                self.refreshStatus()
+            }
+        }
+    }
+
     func toggleRouteWatch() {
         let watching = routeReport?.watching == true
         if watching {
@@ -831,12 +946,45 @@ final class ChannelStore: ObservableObject {
         }
     }
 
+    func setTimezoneModeAuto() {
+        runAction(id: "set_tz", args: ["timezone", "auto"], okText: "已开启时区自动跟随出口地区")
+    }
+
     func setTimezone(_ tz: String, label: String) {
         guard Self.isValidTimezone(tz) else {
             showToast(.error, "无效时区", detail: "时区标识不合法，已拒绝写入配置")
             return
         }
-        runAction(id: "set_tz", args: ["timezone", tz], okText: "已切换通道注入时区：\(label)")
+        runAction(id: "set_tz", args: ["timezone", tz], okText: "已切换手动通道时区：\(label)")
+    }
+
+    func randomizePort() {
+        let actionId = "randomize_port"
+        guard !activeActions.contains(actionId) else { return }
+        activeActions.insert(actionId)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = self.call(["port", "--randomize", "--json"])
+            let parsed = self.decode(result.text, PortChangeResult.self, label: "PortChangeResult")
+            DispatchQueue.main.async {
+                self.activeActions.remove(actionId)
+                if result.code == 0, let parsed, parsed.ok, let listen = parsed.listen {
+                    self.markDone(actionId)
+                    let detail = parsed.browserRestartRequired == true
+                        ? "请重启专用浏览器以应用新端口。"
+                        : (parsed.restarted == true ? "已平滑重启后台通道并同步守护配置。" : "已保存新的监听端口。")
+                    self.showToast(.success, "通道端口已更换为 \(listen)", detail: detail)
+                } else {
+                    let detail = parsed?.error ?? result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    self.showToast(
+                        .error,
+                        "更换通道端口失败",
+                        detail: detail.isEmpty ? "命令返回退出码 \(result.code)" : String(detail.prefix(180))
+                    )
+                }
+                self.refreshStatus()
+                self.loadLogs()
+            }
+        }
     }
 
     func syncSystemTimezone(_ tz: String, label: String) {
@@ -918,9 +1066,9 @@ final class ChannelStore: ObservableObject {
     }
 
     func copyTerminalProxy() {
-        withVerifiedChannel(action: "copy_proxy") { endpoint, _ in
-            let command = "export HTTP_PROXY=http://\(endpoint) HTTPS_PROXY=http://\(endpoint) ALL_PROXY=socks5h://\(endpoint)"
-            self.copyToPasteboard(command, toastTitle: "已复制终端代理环境变量")
+        withVerifiedChannel(action: "copy_proxy") { endpoint, tz in
+            let command = "export HTTP_PROXY=http://\(endpoint) HTTPS_PROXY=http://\(endpoint) ALL_PROXY=socks5h://\(endpoint) TZ=\(tz) LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8"
+            self.copyToPasteboard(command, toastTitle: "已复制终端代理与时区环境变量")
         }
     }
 
@@ -967,6 +1115,8 @@ final class ChannelStore: ObservableObject {
         p.executableURL = URL(fileURLWithPath: chrome)
         var env = ProcessInfo.processInfo.environment
         env["TZ"] = timezone
+        env["LANG"] = "en_US.UTF-8"
+        env["LC_ALL"] = "en_US.UTF-8"
         p.environment = env
         p.arguments = [
             "--user-data-dir=\(profile)",
@@ -985,6 +1135,21 @@ final class ChannelStore: ObservableObject {
                                                     attributes: [.posixPermissions: 0o700])
             try p.run()
             showToast(.success, "已启动 Claude 网页安全版", detail: "本机代理 \(endpoint) · 时区 \(timezone)")
+            if let portText = endpoint.split(separator: ":").last, let port = Int(portText) {
+                let pid = p.processIdentifier
+                DispatchQueue.global(qos: .utility).async {
+                    let result = Self.callSync(["browser-record", String(pid), timezone, String(port)])
+                    guard result.code != 0 else { return }
+                    let detail = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    DispatchQueue.main.async {
+                        self.showToast(
+                            .warning,
+                            "专用浏览器归属核验未完成",
+                            detail: detail.isEmpty ? "引擎无法确认专属 Chrome 进程" : String(detail.prefix(180))
+                        )
+                    }
+                }
+            }
         } catch {
             showToast(.error, "启动 Chrome 失败", detail: error.localizedDescription)
         }
@@ -1221,12 +1386,13 @@ final class ChannelStore: ObservableObject {
         }
     }
 
-    func copyDiagnosticReport(profile: String = "paranoid") {
+    func copyDiagnosticReport(profile: String? = nil) {
         let actionId = "copy_diag_report"
         guard !isRunning(actionId) else { return }
         activeActions.insert(actionId)
+        let selectedProfile = profile ?? daemonSandboxProfile
         DispatchQueue.global(qos: .userInitiated).async {
-            let r = self.call(["report", "--markdown", "--profile", profile])
+            let r = self.call(["report", "--markdown", "--profile", selectedProfile])
             DispatchQueue.main.async {
                 self.activeActions.remove(actionId)
                 let md = r.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1248,7 +1414,7 @@ final class ChannelStore: ObservableObject {
             guard !isRunning(actionId) else { return }
             activeActions.insert(actionId)
         }
-        let current = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "3.40"
+        let current = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "3.50"
         var args = ["check-update", "--json", "--current", current]
         if force { args.append("--force") }
         DispatchQueue.global(qos: .utility).async {

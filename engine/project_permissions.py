@@ -3,6 +3,7 @@
 import fcntl
 import json
 import os
+import plistlib
 import re
 import shutil
 import stat
@@ -21,10 +22,80 @@ PROFILE_NAME = 'claude_code_ide.sb'
 RULES_NAME = 'project-permissions.sb'
 HEADER = ';; Claude Channel project permissions '
 MARKER = ';; Claude Channel managed permissions'
+PROFILES = ('strict', 'daily', 'paranoid')
 BLOCKED_PORTS = {
-    1080, 1081, 1086, 1087, 2080, 6152, 6153,
-    7890, 7891, 7897, 8118, 8888, 9090, 9097, 10808, 20170, 20171,
+    *range(1080, 1090), 2080, 2081, 6152, 6153, *range(7890, 7900),
+    8118, 8888, 9090, 9097, 10808, 10809, 20170, 20171, 20172,
 }
+LISTENERS = ('port', 'socks-port', 'mixed-port', 'redir-port', 'tproxy-port')
+
+
+def profile_name(cfg):
+    level = cfg.get('sandbox_profile', 'strict')
+    if level not in PROFILES:
+        raise ValueError('未知的守护沙盒档位')
+    return level
+
+
+def installed_level(path):
+    try:
+        with Path(path).open(encoding='utf-8') as stream:
+            header = stream.read(256)
+    except (ValueError, OSError):
+        return None
+    for level in PROFILES:
+        if f'claude_{level}.sb' in header:
+            return level
+    return 'paranoid'  # Legacy policies predate the profile selector.
+
+
+def listener_ports(settings):
+    ports = set()
+    for key in LISTENERS:
+        value = settings.get(key, 0)
+        if type(value) is not int or not 0 <= value <= 65535:
+            raise ValueError(f'Mihomo 端口无效：{key}')
+        if value:
+            ports.add(value)
+    for key in ('external-controller', 'external-controller-tls'):
+        endpoint = settings.get(key)
+        if endpoint:
+            address = endpoint if '://' in endpoint else 'http://' + endpoint
+            port = urlsplit(address).port
+            if port:
+                ports.add(port)
+    return sorted(ports)
+
+
+def local_rules(cfg, level):
+    """Only widen loopback after receiving a fresh controller listener snapshot."""
+    if not cfg.get('_service_ports'):
+        return ''
+    bridge = int(cfg['listen_port'])
+    if bridge in cfg['_service_ports']:
+        raise ValueError('通道端口与代理监听端口冲突')
+    blocked = _reserved_ports(cfg) - {bridge}
+    rules = []
+    if level in ('daily', 'strict'):
+        rules.append('(allow network-outbound (remote tcp "localhost:*"))')
+    rules.append('(deny network-outbound')
+    rules.extend(f'  (remote tcp "localhost:{port}")' for port in sorted(blocked))
+    return '\n'.join(rules) + ')\n'
+
+
+def screenshot_dir():
+    try:
+        with (HOME / 'Library/Preferences/com.apple.screencapture.plist').open('rb') as stream:
+            value = plistlib.load(stream).get('location')
+        if not isinstance(value, str) or not value.startswith(('/', '~/')):
+            return None
+        folder = (HOME / value[2:] if value.startswith('~/') else Path(value)).resolve(strict=True)
+        if HOME in folder.parents and folder.is_dir() and not _has_unsafe_sbpl_chars(folder):
+            if not _protected_project(folder) or folder.relative_to(HOME).parts[0] in ('Desktop', 'Pictures'):
+                return str(folder)
+    except (AttributeError, OSError, ValueError, RuntimeError, plistlib.InvalidFileException):
+        pass
+    return None
 
 
 def _has_unsafe_sbpl_chars(value):
@@ -40,9 +111,10 @@ def _protected_project(path):
     if _is_home_or_ancestor(path):
         return True
     if HOME in path.parents:
+        if path in (HOME / 'Desktop', HOME / 'Pictures', HOME / 'Movies', HOME / 'Music'):
+            return True
         return path.relative_to(HOME).parts[0] in {
-            'Applications', 'Desktop', 'Library', 'Movies', 'Music',
-            'Pictures', '.ssh', '.aws', '.gnupg', '.config', '.local', '.kube', '.docker', '.claude',
+            'Applications', 'Library', '.ssh', '.aws', '.gnupg', '.config', '.local', '.kube', '.docker', '.claude',
         }
     return path.parts[1] in {
         'Applications', 'Library', 'System', 'etc', 'var', 'tmp', 'private', 'usr', 'bin', 'sbin', 'dev', 'opt',
@@ -85,6 +157,10 @@ def _reserved_ports(cfg=None):
         cfg = _load_active_cfg()
     reserved = set(BLOCKED_PORTS) | {10808}
     if isinstance(cfg, dict):
+        for port in cfg.get('_service_ports', ()):
+            if type(port) is not int or not 1 <= port <= 65535:
+                raise ValueError('代理监听端口无效')
+            reserved.add(port)
         for key in ('listen_port', 'upstream_port', 'mixed_port', 'mixed-port', 'controller_port'):
             val = cfg.get(key)
             if val is None:
@@ -368,6 +444,9 @@ def managed_suffix():
         f'(deny file-read* file-write* (subpath {_quote(config_dir)}))\n'
         f'(deny file-write* (subpath {_quote(GUARD_DIR)}))\n'
     )
+    network = GUARD_DIR / 'guard-network.sb'
+    if network.is_file():
+        suffix += f'(import {_quote(network)})\n'
     if os.environ.get('CLAUDE_CHANNEL_CONFIG'):
         config_file = Path(os.environ['CLAUDE_CHANNEL_CONFIG']).resolve()
         suffix += (f'(deny file-read* file-write* (literal {_quote(config_file)}) '
@@ -431,6 +510,7 @@ def install_for_guard(cfg=None):
         if (GUARD_DIR / RULES_NAME).exists():
             projects = _read_projects(cfg=cfg)
             _write_projects(projects, cfg=cfg)
+        _atomic_write(GUARD_DIR / 'guard-network.sb', local_rules(cfg, profile_name(cfg)) or ';; bridge only\n')
         _attach(GUARD_DIR / PROFILE_NAME, cfg=cfg)
 
 
@@ -526,7 +606,7 @@ def _trusted_config_root():
     return HOME / '.claude'
 
 
-def sandbox_args(profile, project, *, proxy_port=10808, executable='/usr/bin/python3'):
+def sandbox_args(profile, project, *, proxy_port=10808, executable='/usr/bin/python3', network_rules=''):
     """Build a sandbox command for the selected project and executable."""
     excluded = {Path('/'), Path('/Users'), HOME, *HOME.parents}
 
@@ -542,8 +622,11 @@ def sandbox_args(profile, project, *, proxy_port=10808, executable='/usr/bin/pyt
     if type(proxy_port) is not int or not 1024 <= proxy_port <= 65535:
         raise ValueError('通道监听端口无效')
     args = ['/usr/bin/sandbox-exec', '-f', str(profile)]
+    if network_rules:
+        args = ['/usr/bin/sandbox-exec', '-p', Path(profile).read_text(encoding='utf-8') + '\n' + network_rules]
     fields = {
         'HOME_DIR': HOME,
+        'SCREENSHOTS': screenshot_dir() or HOME / 'Desktop',
         'PROJECT_DIR': project,
         'EXT_BIN_DIR': ext,
         'EXT_BIN_PATH': binary,

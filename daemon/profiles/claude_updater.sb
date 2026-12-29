@@ -23,3 +23,9 @@
   (subpath (string-append apps "/Claude.app"))
   (subpath (string-append apps "/.Claude.app.sandbox-staging"))
   (subpath (string-append apps "/.Claude.app.sandbox-old")))
+(allow file-read*
+  (subpath "/usr/share/zoneinfo")
+  (subpath "/private/var/db/timezone"))
+(deny file-read*
+  (literal "/private/etc/localtime")
+  (literal "/etc/localtime"))

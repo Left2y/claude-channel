@@ -1,0 +1,8 @@
+#!/bin/sh
+# Only known image forms are handled by the native reader.
+if [ "${1:-}" = "-e" ]; then
+    "${0%/*}/claude-pasteboard" "$@"
+    result=$?
+    if [ "$result" != 64 ]; then exit "$result"; fi
+fi
+exec /usr/bin/osascript "$@"

@@ -180,6 +180,18 @@
 (if (param "GIT_COMMON_DIR")
   (allow file-read* file-write* (subpath (param "GIT_COMMON_DIR"))))
 
+;; Screenshots are readable. The app's native temp directory is already outside HOME.
+(allow file-read*
+  (subpath (string-append (param "HOME_DIR") "/Desktop"))
+  (subpath (string-append (param "HOME_DIR") "/Pictures"))
+  (subpath (string-append (param "HOME_DIR") "/.local/share/claude-channel/engine/tools")))
+(if (param "SCREENSHOTS") (allow file-read* (subpath (param "SCREENSHOTS"))))
+(allow file-read* file-write*
+  (subpath (string-append (param "HOME_DIR") "/.npm/_npx"))
+  (subpath (string-append (param "HOME_DIR") "/.cache/uv"))
+  (subpath (string-append (param "HOME_DIR") "/Library/Caches/uv"))
+  (subpath (string-append (param "HOME_DIR") "/.bun/install/cache"))
+  (subpath (string-append (param "HOME_DIR") "/Library/Caches/pnpm")))
 ;; 8. 末位强拒绝（Seatbelt 后匹配生效）：始终保护通道配置/密钥、守护运行时与非登录钥匙串，仅开放登录钥匙串读写
 (deny file-read* file-write*
   (subpath (string-append (param "HOME_DIR") "/.config/alma/claude-channel"))
@@ -196,3 +208,9 @@
   (subpath "/usr/local")
   (subpath (string-append (param "HOME_DIR") "/.local/share/claude-channel"))
   (literal (string-append (param "HOME_DIR") "/.claude/settings.json")))
+(allow file-read*
+  (subpath "/usr/share/zoneinfo")
+  (subpath "/private/var/db/timezone"))
+(deny file-read*
+  (literal "/private/etc/localtime")
+  (literal "/etc/localtime"))

@@ -136,6 +136,9 @@ def collect_report(core, cfg, *, project=None, profile="paranoid", cached_checks
         if cached_checks and os.path.isfile(core.CHECK_CACHE_PATH):
             obj = core._json_object(core.CHECK_CACHE_PATH)
             if isinstance(obj, dict) and isinstance(obj.get("items"), list) and obj["items"]:
+                if hasattr(core, 'local_access_check'):
+                    obj["items"] = [item for item in obj["items"] if item.get("key") != "local_access"]
+                    obj["items"].append(core.local_access_check(cfg))
                 return obj
         return core.collect_checks(cfg)
 
@@ -204,8 +207,14 @@ def collect_report(core, cfg, *, project=None, profile="paranoid", cached_checks
         if err:
             errors[key] = redact_text(err, extra_usernames=usernames)
 
+    tz_info = core.resolve_tz(cfg) if hasattr(core, "resolve_tz") else {
+        "tz": cfg.get("tz", ""),
+        "tz_mode": cfg.get("tz_mode", "auto"),
+        "colo_tz": "",
+        "tz_mismatch": False,
+    }
     meta = {
-        "app_version": getattr(core, "APP_VERSION", "3.40"),
+        "app_version": getattr(core, "APP_VERSION", "3.50"),
         "generated_at": datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "ts": now,
         "platform": platform.platform(),
@@ -214,7 +223,10 @@ def collect_report(core, cfg, *, project=None, profile="paranoid", cached_checks
         "group": cfg.get("group", ""),
         "bound_node": redact_text(cfg.get("bound_node", ""), extra_usernames=usernames),
         "listen": f"{cfg.get('listen_host', '127.0.0.1')}:{cfg.get('listen_port', 10808)}",
-        "tz": cfg.get("tz", ""),
+        "tz": tz_info.get("tz", ""),
+        "tz_mode": tz_info.get("tz_mode", "auto"),
+        "colo_tz": tz_info.get("colo_tz", ""),
+        "tz_mismatch": bool(tz_info.get("tz_mismatch")),
         "profile": profile,
         "project": redact_text(str(evidence.get("project") or ""), extra_usernames=usernames),
     }
@@ -252,17 +264,20 @@ def render_markdown(report, *, extra_usernames=None):
     meta = report.get("meta") or {}
     errors = report.get("errors") or {}
     lines = [
-        f"# Claude 专属通道 脱敏诊断报告 (v{meta.get('app_version', '3.40')})",
+        f"# Claude 专属通道 脱敏诊断报告 (v{meta.get('app_version', '3.50')})",
         "",
         f"- 生成时间（UTC）：`{meta.get('generated_at', '')}`",
         f"- 系统 / 架构：`{meta.get('platform', '')}` (`{meta.get('machine', '')}`)",
         f"- Python：`{meta.get('python', '')}`",
         f"- 策略组 / 绑定节点：`{meta.get('group', '')}` → `{meta.get('bound_node') or '未绑定'}`",
-        f"- 本机通道 / 时区：`{meta.get('listen', '')}` / `{meta.get('tz', '')}`",
+        f"- 本机通道 / 时区：`{meta.get('listen', '')}` / `{meta.get('tz', '')}`"
+        + (f"（{'自动' if meta.get('tz_mode') == 'auto' else '手动'}"
+           + (f"，与出口推断 {meta.get('colo_tz')} 不一致" if meta.get("tz_mismatch") and meta.get("colo_tz") else "")
+           + "）" if meta.get("tz_mode") else ""),
         f"- 检查沙盒档位：`{meta.get('profile', 'paranoid')}`"
         + (f"（项目：`{meta.get('project')}`）" if meta.get("project") else ""),
         "",
-        "## 1. 七项全链路安全核验",
+        "## 1. 全链路安全核验",
     ]
 
     checks = (report.get("checks") or {}).get("items") or []

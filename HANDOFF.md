@@ -1,8 +1,24 @@
-# 给 Alma 的发布交接 · Claude 专属通道 v3.40
+# Claude 专属通道 v3.50 交接与验收记录
 
-本机安装包路径为 `outputs/Claude专属通道-v3.40-mihomo.dmg`。Git 忽略 DMG 文件。对外分发的签名、公证和源码条件见下文。
+本机安装包路径为 `outputs/Claude专属通道-v3.50-mihomo.dmg`。Git 忽略 DMG 文件。对外分发的签名、公证和源码条件见下文。
 
-## 发布内容
+## v3.50 正式版验收（Build 350）
+
+- **交付内容**：
+  - 代理目标分类、第三方公网 MCP 分流策略（受保护服务强制逐连接代理链核验，拒绝所有本地与私网地址字面量）；
+  - 守护沙盒档位同步（默认 `strict`，保留桌面子目录与日常项目读写、支持自定义截图目录、MCP 包缓存及原生 `claude-pasteboard` PNG 读图工具）；
+  - 五套 Seatbelt 规则统一阻断直接读取 `/private/etc/localtime` 与 `/etc/localtime`，同时保持 `/usr/share/zoneinfo` 与 `/private/var/db/timezone` 可读；
+  - 出口 `colo` ↔ IANA 时区自动对齐模式（`tz_mode: "auto" | "manual"`，手动跨区不一致在状态、自检与面板告警），守护写入 `~/.claude/settings.json` 与终端导出命令同步包含 `TZ`、`LANG`、`LC_ALL` 并在停用守护 / `repair` 时干净还原；
+  - 全新配置初始化在 `30000–59999` 随机分配空闲高位回环端口（已有 `config.json` 升级保持原端口兼容），新增 `port [--randomize | --set <1024-65535>]` 命令与面板一键换端口，自动平滑重启运行中通道桥、同步守护配置与 `settings.json`，并在专用 Chrome 仍停留在旧端口/旧时区时触发重启提示。
+- **构建与签名**：本机 ad-hoc 签名 + Hardened Runtime，DMG SHA-256 为 `06a89958f41b6b989b04428186983b113d76df5450ffb42cc141c0469c79c9d0`。已通过 `codesign --verify --deep --strict`、原生剪贴板工具签名校验、`hdiutil verify` 与只读挂载包版本号校验（v3.50 / Build 350）。
+- **全量单测与挂载隔离实测**：
+  - 隔离临时目录下 `/usr/bin/python3` 运行 157 项单元测试全部通过（含原有 142 项及 v3.50 新增 15 项）；
+  - 只读挂载 DMG 后实测：原生 `claude-pasteboard --selftest` 输出 `PNG OK`；全部 5 套随包 `.sb` 规则均拦截 `/etc/localtime`、`/private/etc/localtime` 及 `readlink` 且 `TZ=America/Los_Angeles` 正常解析为 `PST/PDT`；
+  - 空配置运行挂载包 `ClaudeChannel --selftest` 返回 1（3 项沙盒均 `ok`，未绑定时正确 fail-closed）；
+  - 在本地回环模拟 Mihomo 控制器、SOCKS5、本地自签 TLS 服务与真实挂载桥下运行 `ClaudeChannel --selftest` 返回 0（7 项 `ok` + CLI 接管 `off`，`colo=LAX` 自动对齐 `America/Los_Angeles`，监听高位端口 `44844`）；实测手动时区跨区告警、切回自动模式及运行中通道桥 `port --randomize` 平滑迁移（`44844 → 34573`），测试完成后完整卸载并清理临时目录，未触碰本机真实 Mihomo、绑定与后台服务。
+- **剩余注意**：本机安装包为 ad-hoc 签名；真实住宅节点出口、实际 Claude Code 的 `Ctrl+V` 贴图交互与 Chrome 重启提示体验待用户在真实会话中复验。
+
+## 历史发布内容
 
 - v3.40（构建号 340）：
   - **2026.12 核实版分流、KYC 与遥测对齐**：`CLAUDE_DOMAINS` 由 27 项扩充至 35 项（新增 `yoti.com`、`siftscience.com`、`intercomassets.com`、`intercom-messenger.com` 与 `clau.de`、`claude.app`、`claude.dev`、`claude.site`）；小火箭模板（`cmd_conf`）补齐 `datadoghq.com`/`usefathom.com` 遥测 `REJECT`、官方生态域、KYC/反欺诈/客服域与 3 条 Anthropic 官方 IP 段（`no-resolve`，置于内网/CN 规则前）。严守红线，排除 `34.8.0.0/16` 与 `fcmtoken.googleapis.com`。
@@ -25,7 +41,7 @@
 ## 产物与复验
 
 - 适用于 Apple Silicon Mac、macOS 13 及以上。需要 Python 3.9 或更新版本，应用支持 Homebrew、python.org 和已安装的 Apple 开发工具提供的解释器。
-- 构建清单只安装本项目的引擎、独立 Mihomo 守护、包装器、自检和五份沙盒规则。旧版 `_upstream_guard.py`、`original_ide.sb.tmpl`、参考探针和开发机工作台工具均不在清单内。
+- 构建清单安装本项目的引擎、独立 Mihomo 守护、包装器、自检、原生剪贴板工具和五份沙盒规则。旧版 `_upstream_guard.py`、`original_ide.sb.tmpl`、参考探针和开发机工作台工具均不在清单内。
 
 ### v3.40 本机验收
 

@@ -162,6 +162,7 @@ struct ChannelStatus: Decodable {
     var channel: String?
     var via: String?
     var listen: String?
+    var listenPort: Int?
     var pid: Int?
     var group: String?
     var node: String?
@@ -175,6 +176,10 @@ struct ChannelStatus: Decodable {
     var channelRunning: Bool?
     var boundNode: String?
     var tz: String?
+    var tzMode: String?
+    var savedTz: String?
+    var coloTz: String?
+    var tzMismatch: Bool?
     var tzValid: Bool?
     var locked: Bool?
     var lockReason: String?
@@ -182,9 +187,19 @@ struct ChannelStatus: Decodable {
     var watchRunning: Bool?
     var watchPid: Int?
     var desktopInstalled: Bool?
+    var sandboxProfile: String?
+    var bridgeAllowThirdParty: Bool?
+    var browserRestartRequired: Bool?
     var exitHistory: ExitHistorySummary?
     var resetSnapshot: ExitSnapshotStatus?
     var postResetIpCollision: Bool?
+
+    var effectiveSandboxProfile: String {
+        guard let sandboxProfile, ["daily", "strict", "paranoid"].contains(sandboxProfile) else {
+            return "strict"
+        }
+        return sandboxProfile
+    }
 
     var hasResetCollision: Bool {
         postResetIpCollision == true
@@ -195,6 +210,17 @@ struct ChannelStatus: Decodable {
     var validatedTimezone: String? {
         guard tzValid == true, let tz, ChannelStore.isValidTimezone(tz) else { return nil }
         return tz
+    }
+
+    var isAutoTimezone: Bool {
+        (tzMode ?? "auto") == "auto"
+    }
+
+    var effectiveListenPort: Int? {
+        if let listenPort, (1...65535).contains(listenPort) { return listenPort }
+        guard let listen, let colon = listen.lastIndex(of: ":"),
+              let port = Int(listen[listen.index(after: colon)...]), (1...65535).contains(port) else { return nil }
+        return port
     }
 
     var loopbackEndpoint: String? {
@@ -461,9 +487,20 @@ struct OverrideResponse: Decodable {
     let error: String?
 }
 
+struct PortChangeResult: Decodable {
+    let ok: Bool
+    let previousPort: Int?
+    let listenPort: Int?
+    let listen: String?
+    let restarted: Bool?
+    let browserRestartRequired: Bool?
+    let error: String?
+}
+
 // MARK: - 安全核验项默认文案
 
 let securityCheckTitles: [String: String] = [
+    "local_access": "本地访问与通道策略",
     "desktop_sandbox": "桌面端 Seatbelt 沙盒配置核验",
     "ide_sandbox": "Claude Code / IDE 沙盒规则核验",
     "updater_sandbox": "更新器沙盒配置核验",
@@ -474,6 +511,7 @@ let securityCheckTitles: [String: String] = [
 ]
 
 let securityCheckSubtitles: [String: String] = [
+    "local_access": "核对守护档位、第三方策略、端口、时区对齐与浏览器重启提示",
     "desktop_sandbox": "检查本机能否加载用于桌面端的 Seatbelt 规则",
     "ide_sandbox": "检查终端与 IDE 的隔离规则是否生效",
     "updater_sandbox": "检查本机能否加载更新器的 Seatbelt 规则",

@@ -261,3 +261,27 @@ class Session:
         for kind, record in self.records.items():
             if record['current'] and self._save(kind, dict(record, current=False)):
                 record['current'] = False
+
+
+def record_browser(core, pid, timezone, port):
+    """Only the profile owner can supply a durable launch observation."""
+    start = runtime_evidence.process_start(pid)
+    profile = os.path.join(core.GUARD_DIR, 'claude-web-profile')
+    if (not start or not core.is_valid_tz(timezone) or not 1024 <= port <= 65535
+            or mihomo._process_path(pid) != _CHROME
+            or not _has_switches(pid, {b'--user-data-dir': os.fsencode(profile)})
+            or runtime_evidence.process_start(pid) != start):
+        raise ValueError('无法核实专属浏览器进程')
+    core.write_json(os.path.join(core.STATE_DIR, 'browser-launch.json'),
+                    dict(pid=pid, start=start, tz=timezone, listen_port=port))
+
+
+def browser_restart_required(core, cfg):
+    try:
+        record = core._json_object(os.path.join(core.STATE_DIR, 'browser-launch.json'))
+        start = record.get('start')
+        current_tz = core.effective_tz(cfg) if hasattr(core, 'effective_tz') else cfg['tz']
+        return bool(start and runtime_evidence.process_start(record['pid']) == start
+                    and (record['tz'] != current_tz or record['listen_port'] != cfg['listen_port']))
+    except (OSError, KeyError, ValueError, TypeError):
+        return False

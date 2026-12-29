@@ -338,14 +338,14 @@ def _ports(prefix, project, permissions, cfg=None):
 def _sandbox(core, cfg, project):
     installed = Path(core.GUARD_DIR) / 'claude_code_ide.sb'
     is_installed = installed.is_file()
-    profile = installed if is_installed else Path(core.PROFILE_DIR) / 'claude_paranoid.sb'
-    label = '已安装守护沙盒' if is_installed else '随包 Paranoid 沙盒'
+    import project_permissions as permissions
+    level = permissions.profile_name(cfg)
+    profile = installed if is_installed else Path(core.PROFILE_DIR) / f'claude_{level}.sb'
+    label = '已安装守护沙盒' if is_installed else f'随包 {level} 沙盒'
     if sys.platform != 'darwin':
         return label, [_item('sandbox', '沙盒模拟', 'na', 'XNU 沙盒诊断需要 macOS。')]
     if not profile.is_file() or not os.access('/usr/bin/sandbox-exec', os.X_OK):
         return label, [_item('sandbox', '沙盒模拟', 'warn', '找不到沙盒规则或 sandbox-exec。')]
-
-    import project_permissions as permissions
 
     try:
         args = permissions.sandbox_args(profile, project, proxy_port=cfg['listen_port'], executable=sys.executable)
@@ -390,7 +390,7 @@ def evidence_report(core, cfg, project=None, *, profile='paranoid'):
     else:
         policy = policy_evidence.profile_rows(core, cfg, None, profile=profile)
         policy.append(_item('policy_project', '尚未选择项目', 'na', '在「项目权限」选择文件夹后运行诊断。'))
-    components = runtime_evidence.rows(core, cfg, policy_rows=policy if profile == 'paranoid' else None)
+    components = runtime_evidence.rows(core, cfg, policy_rows=policy if profile == cfg.get('sandbox_profile', 'strict') else None)
     return dict(ok=True, ts=int(time.time()), profile=profile, project=str(project) if project is not None else None,
                 clients=client_evidence.rows(core, cfg), components=components, policy=policy)
 
@@ -405,4 +405,4 @@ def report(core, cfg, project):
         sandbox = pool.submit(_sandbox, core, cfg, project)
         profile, sandbox_items = sandbox.result()
         items = [*mihomo.result(), *bridge.result(), *routes.result(), *sandbox_items]
-    return dict(ok=True, project=str(project), profile=profile, policy=policy_evidence.rows(core, cfg, project), items=items)
+    return dict(ok=True, project=str(project), profile=profile, policy=policy_evidence.rows(core, cfg, project, profile=cfg.get('sandbox_profile', 'strict')), items=items)

@@ -64,12 +64,20 @@ def read_cfg():
         cfg[key] = int(value)
     if type(cfg['verify_interval']) is not int or cfg['verify_interval'] <= 0:
         raise ValueError('出口核验间隔无效')
-    cfg['tz'] = core.validate_tz(cfg.get('tz'))
+    project_permissions.profile_name(cfg)
+    cfg['_screenshots'] = project_permissions.screenshot_dir()
+    cfg.pop('_service_ports', None)
+    if not DRY_RUN and cfg.get('bound_node'):
+        cfg['_service_ports'] = core.active_listeners(cfg)
+    cfg['tz_mode'] = core.validate_tz_mode(cfg.get('tz_mode'))
+    cfg['saved_tz'] = core.validate_tz(cfg.get('tz'))
+    cfg['tz'] = core.effective_tz(cfg)
     return cfg
 
 
 def refresh_profiles(cfg):
-    for src, target in ((Path(core.PROFILE_DIR) / 'claude_paranoid.sb', IDE_PROFILE),
+    level = project_permissions.profile_name(cfg)
+    for src, target in ((Path(core.PROFILE_DIR) / f'claude_{level}.sb', IDE_PROFILE),
                         (HERE / 'profiles/claude_desktop.sb', DESKTOP_PROFILE),
                         (HERE / 'profiles/claude_updater.sb', GUARD_DIR / 'claude_updater.sb')):
         core._write_private_text(target, project_permissions.guard_profile_text(src))
@@ -82,6 +90,8 @@ def sync_wrapper_config(cfg):
     # Only the guard needs the controller configuration and credentials. The
     # wrapper reads this non-secret snapshot even inside the paranoid profile.
     data = {'target_timezone': cfg['tz'], 'listen_host': cfg['listen_host'], 'listen_port': cfg['listen_port'],
+            'sandbox_profile': project_permissions.profile_name(cfg),
+            'screenshots': cfg.get('_screenshots') or str(HOME / 'Desktop'),
             'guard_python': str(Path(sys.executable).resolve(strict=True)),
             'reserved_ports': ','.join(map(str, sorted(project_permissions._reserved_ports(cfg))))}
     core.write_json(CHANNEL_CFG_PATH, data, mode=0o600)
@@ -214,6 +224,9 @@ def enforce_wrappers(cfg):
     env.update({key.lower(): value for key, value in env.items()})
     env.update(DISABLE_TELEMETRY='1', DISABLE_ERROR_REPORTING='1', DISABLE_AUTOUPDATER='1', DO_NOT_TRACK='1',
                CLAUDE_CODE_ATTRIBUTION_HEADER='0', CLAUDE_CODE_DISABLE_TERMINAL_TITLE='1')
+    lang = cfg.get('lang') or core.DEFAULTS['lang']
+    tz = core.validate_tz(cfg.get('tz'))
+    env.update(TZ=tz, LANG=lang, LC_ALL=lang)
     core.apply_guard_settings(str(HOME / '.claude/settings.json'), env, env=True)
     for directory, app in IDE_TARGETS:
         extensions = HOME / directory / 'extensions'
@@ -237,6 +250,7 @@ def enforce_sessions(cfg, state):
     env = dict(os.environ, TZ=cfg['tz'], LANG='en_US.UTF-8', LC_ALL='en_US.UTF-8', CLAUDE_XNU_SANDBOXED='1')
     for key, value in {'HTTP_PROXY': http, 'HTTPS_PROXY': http, 'ALL_PROXY': socks, 'NO_PROXY': 'localhost,127.0.0.1,::1'}.items():
         env[key] = env[key.lower()] = value
+    core.add_pasteboard_tools(env)
     flags = ['-D', f'HOME_DIR={HOME}']
     for key, value in core._desktop_profile_params(cfg).items():
         flags.extend(['-D', f'{key}={value}'])
@@ -276,6 +290,12 @@ def check_route(cfg, state):
         result = core.verify(cfg, **options)
         if result.get('ok') is not True or result.get('node') != bound or not result.get('ip'):
             raise ValueError('真实出口核验未通过')
+        resolved_tz = core.effective_tz(dict(cfg, tz=cfg.get('saved_tz', cfg['tz'])), state=result)
+        if resolved_tz != cfg['tz']:
+            cfg['tz'] = resolved_tz
+            if not DRY_RUN:
+                sync_wrapper_config(cfg)
+                enforce_wrappers(cfg)
         state.last_verify = now
     return bound
 
@@ -288,10 +308,7 @@ def enforce_policy(state):
             state.last_verify = state.last_enforce = state.last_heartbeat = None
             if not DRY_RUN:
                 lock('正在应用通道配置')
-                if state.config is None:
-                    refresh_profiles(cfg)
-                else:
-                    project_permissions.install_for_guard(cfg=cfg)
+                refresh_profiles(cfg)
                 sync_wrapper_config(cfg)
             state.config = cfg
         now = time.monotonic()

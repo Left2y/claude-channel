@@ -17,8 +17,9 @@ from xml.parsers.expat import ExpatError
 
 # These Python modules are imported by the bridge and by the guard's copy of channel.
 # The guard additionally executes its own script. Profiles are compared separately.
-ENGINE_MODULES = ('channel.py', 'mihomo.py', 'project_permissions.py', 'client_evidence.py',
+ENGINE_MODULES = ('channel.py', 'bridge_policy.py', 'mihomo.py', 'project_permissions.py', 'client_evidence.py',
                   'runtime_evidence.py', 'clash_override.py', 'exit_history.py')
+TOOLS = ('claude-pasteboard', 'osascript')
 GUARD_SCRIPT = 'claude_ip_guard.py'
 WRAPPER = 'claude_cli_sandbox.sh'
 BRIDGE_RECORD = 'bridge-runtime.json'
@@ -100,7 +101,7 @@ def _guard_install_digest(code, engine, daemon, wrapper_dir, *, installed=False)
     """Inputs consumed by refresh_profiles, the staged wrapper and its actual launch copy."""
     if not code:
         return ''
-    resources = ((engine / 'profiles', ('claude_paranoid.sb',)),
+    resources = ((engine / 'profiles', ('claude_paranoid.sb', 'claude_strict.sb', 'claude_daily.sb')),
                  (daemon / 'profiles', ('claude_desktop.sb', 'claude_updater.sb')),
                  (daemon, (WRAPPER,)))
     for root, names in resources:
@@ -276,7 +277,7 @@ def _policy_row(core, cfg, policy_rows, baseline):
             return _row(key, title, 'warn', '未知', '已安装策略文件类型异常，无法核对。')
         if policy_rows is None:
             import policy_evidence
-            policy_rows = policy_evidence.profile_rows(core, cfg, None)
+            policy_rows = policy_evidence.profile_rows(core, cfg, None, profile=cfg.get('sandbox_profile', 'strict'))
         snapshot = {item['key']: item for item in policy_rows}
         source = snapshot.get('policy_source', {})
         if source.get('installed') is not True or source.get('state') != 'ok':
@@ -309,10 +310,14 @@ def rows(core, cfg, *, policy_rows=None):
     reference = _digest(engine, ENGINE_MODULES)
     disk = reference if engine == installed else _digest(installed, ENGINE_MODULES)
     guard_code = _guard_digest(disk, guard_dir / 'daemon')
+    reference_files, disk_files = reference, disk
+    if (engine / 'tools').exists() or (installed / 'tools').exists():
+        reference_files = _digest(engine / 'tools', TOOLS, engine_digest=reference, executable=True) if reference else ''
+        disk_files = _digest(installed / 'tools', TOOLS, engine_digest=disk, executable=True) if disk else ''
     packaged_code = _guard_digest(reference, reference_daemon)
     guard_disk = _guard_install_digest(guard_code, installed, guard_dir / 'daemon', guard_dir, installed=True)
     guard_ref = _guard_install_digest(packaged_code, engine, reference_daemon, reference_daemon)
-    engine_row = _disk_row('runtime_engine_disk', '桥接引擎 · 磁盘', installed, reference, disk, baseline,
+    engine_row = _disk_row('runtime_engine_disk', '桥接引擎 · 磁盘', installed, reference_files, disk_files, baseline,
                            '从当前 App 启动通道可刷新引擎。')
     guard_disk_row = _disk_row('runtime_guard_disk', '守护引擎 · 磁盘', guard_dir / 'daemon', guard_ref, guard_disk,
                                baseline, '请从当前 App 重新启用守护，以刷新脚本、可执行包装器和沙盒规则。')

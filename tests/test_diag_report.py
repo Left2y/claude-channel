@@ -116,7 +116,7 @@ class DiagReportTests(unittest.TestCase):
 
             md = rep["markdown"]
             for heading in (
-                "## 1. 七项全链路安全核验",
+                "## 1. 全链路安全核验",
                 "## 2. 主动负向探测",
                 "## 3. 出口 48 小时历史与清理前 IP 碰撞状态",
                 "## 4. 沙盒规则基线对比",

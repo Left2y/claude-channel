@@ -35,7 +35,8 @@ class RuntimeEvidenceTests(unittest.TestCase):
         (self.bundle / 'daemon').mkdir()
         (self.bundle / 'daemon' / evidence.GUARD_SCRIPT).write_text('original guard')
         (self.bundle / 'profiles').mkdir()
-        (self.bundle / 'profiles/claude_paranoid.sb').write_text('fixture IDE policy')
+        for level in ('daily', 'strict', 'paranoid'):
+            (self.bundle / f'profiles/claude_{level}.sb').write_text('fixture IDE policy')
         (self.bundle / 'daemon/profiles').mkdir()
         for name in ('claude_desktop.sb', 'claude_updater.sb'):
             (self.bundle / 'daemon/profiles' / name).write_text('fixture ' + name)

@@ -2,6 +2,8 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct ProjectPermissionsView: View {
+    @ObservedObject var store: ChannelStore
+
     private struct Feedback {
         let text: String
         let isError: Bool
@@ -227,7 +229,7 @@ struct ProjectPermissionsView: View {
                 .controlSize(.small)
                 .disabled(diagnosing || saving || loadingProject)
             }
-            Text("按守护 CLI / IDE 全量隔离规则探测此目录，结果适用于新启动的沙盒进程。")
+            Text("按守护 CLI / IDE \(sandboxTitle(store.daemonSandboxProfile)) 规则探测此目录，结果适用于新启动的沙盒进程。")
                 .font(.callout)
                 .foregroundStyle(.secondary)
             if let diagnosticFeedback {
@@ -270,6 +272,15 @@ struct ProjectPermissionsView: View {
         case "fail": return "未通过"
         case "na": return "不适用"
         default: return state
+        }
+    }
+
+    private func sandboxTitle(_ profile: String) -> String {
+        switch profile {
+        case "paranoid": return "全量隔离"
+        case "strict": return "通道锁定"
+        case "daily": return "零打扰"
+        default: return "当前"
         }
     }
 

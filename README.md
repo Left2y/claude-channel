@@ -11,19 +11,34 @@
 
 <p align="center">
   <a href="https://github.com/Left2y/claude-channel/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v3.40%20(Build%20340)-059669?style=flat-square" alt="Latest Release v3.40" />
+    <img src="https://img.shields.io/badge/Release-v3.50%20(Build%20350)-059669?style=flat-square" alt="Latest Release v3.50" />
   </a>
   <img src="https://img.shields.io/badge/macOS-13.0%2B%20(Ventura%2B)-111827?style=flat-square&logo=apple" alt="macOS 13.0+" />
   <img src="https://img.shields.io/badge/Arch-Apple%20Silicon%20(arm64)-0F766E?style=flat-square" alt="Apple Silicon arm64" />
   <img src="https://img.shields.io/badge/Python-3.9%2B%20(仅标准库)-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.9+, standard library only" />
   <img src="https://img.shields.io/badge/Core-Clash%20Party%20%7C%20Verge%20Rev%20%7C%20Mihomo-2563EB?style=flat-square" alt="Mihomo Core" />
-  <img src="https://img.shields.io/badge/Tests-142%20Passed-16A34A?style=flat-square" alt="142 Unit Tests" />
+  <img src="https://img.shields.io/badge/Tests-157%20Passed-16A34A?style=flat-square" alt="157 Unit Tests" />
   <img src="https://img.shields.io/badge/License-MIT-yellow?style=flat-square" alt="MIT License" />
 </p>
 
 Claude 专属通道（Mihomo 版）是一个面向 macOS 的本地代理网关与安全面板。它对接**你本机正在运行的 Clash Party、Clash Verge Rev 或独立 Mihomo 核心**，在 `127.0.0.1:10808` 开一条专属通道，只在确认「当前策略组绑定的是你选定的那个住宅节点，并且真实出口确实落在目标地区」时放行流量；一旦节点被切换、规则走错组、核心掉线或出口异常，通道会**立刻关闭已有隧道并拒绝新连接（fail-closed）**。
 
 ---
+
+## v3.50（构建号 350）
+
+- **守护沙盒档位同步与零打扰工作流**：启动中心的沙盒档位同步到 CLI 和 IDE 守护，默认采用 `strict`（保留桌面子目录与日常项目读写、支持自定义截图目录及原生剪贴板 PNG 读图工具）；选择「关闭（手动）」仅影响手动启动。
+- **Seatbelt 最小权限时区隔离**：五套沙盒规则统一阻断直接读取宿主机 `/private/etc/localtime` 与 `/etc/localtime`，同时保持 `/usr/share/zoneinfo` 与 `/private/var/db/timezone` 可读，使显式配置的 `TZ` 正常解析。
+- **出口 `colo` ↔ 时区自动对齐与全入口同步**：新增 `tz_mode: "auto" | "manual"`（默认 `auto`，根据 `claude.ai/cdn-cgi/trace` 返回的 `colo` 自动匹配北美及常见地区 IANA 时区；手动模式跨区不一致时在状态、核验和面板告警）。守护写入 `~/.claude/settings.json` 与终端代理复制均同步 `TZ`、`LANG`、`LC_ALL`，并在停用守护或 `repair` 时干净还原。
+- **随机空闲高位端口与一键换端口**：全新配置初始化在 `30000–59999` 随机分配空闲且不在保留列表中的回环端口（已有 `config.json` 升级保持原端口兼容）；新增 `port [--randomize | --set <端口>]` 命令与面板一键换端口，自动平滑重启运行中的通道桥、同步守护配置与 `settings.json`，并在专用 Chrome 仍使用旧端口/旧时区时提示重启。
+- **MCP 分流与本地地址拦截**：默认允许第三方公网请求按现有 Mihomo 规则分流，适用于 GitHub、npm、PyPI 和远程 MCP；受保护服务仍强制逐连接核验绑定代理链。**这项设置影响所有经桥转发的第三方流量**，关闭「允许第三方 MCP 访问公网」可将范围收窄到受保护服务。两种模式均要求通道健康，并拒绝所有回环与私网地址字面量。
+
+```bash
+python3 -B engine/channel.py profile strict
+python3 -B engine/channel.py bridge-policy allow      # 或 restricted
+python3 -B engine/channel.py timezone auto            # 或 America/Los_Angeles
+python3 -B engine/channel.py port --randomize --json  # 或 --set <1024-65535>
+```
 
 **目录**
 
@@ -57,9 +72,9 @@ Claude 专属通道（Mihomo 版）是一个面向 macOS 的本地代理网关�
 这个工具把「出口是哪个节点」变成一个**可验证、会失败兜底**的约束，而不是一条「尽量遵守」的规则。它主要做四件事：
 
 1. **单一节点绑定**：策略组 `now` 必须等于你绑定的节点，否则拒连并关掉在跑的隧道。
-2. **逐连接代理链核验**：转发 TLS 数据前，通过 Mihomo `/connections` 核对这条连接实际走了哪个策略组、哪个节点；走错组就直接 `DELETE /connections/<id>` 掐断。
+2. **受保护目标的逐连接代理链核验**：转发 TLS 数据前，通过 Mihomo `/connections` 核对这条连接实际走了哪个策略组、哪个节点；走错组就直接 `DELETE /connections/<id>` 掐断。
 3. **真实出口复验**：周期性（以及启动前）实测 `claude.ai/cdn-cgi/trace`，检查 `loc=US`、不是 WARP 出口，并核对出口 IP。
-4. **macOS 内核沙盒**：用 XNU Seatbelt 关掉绕路（直连公网、直连 7890、读硬件指纹、读私钥），只放行 `10808` 通道。
+4. **macOS 内核沙盒**：用 XNU Seatbelt 关掉绕路（直连公网、直连 7890、读硬件指纹、读私钥），公网请求须经通道。
 
 ### 它不做什么
 
@@ -97,19 +112,19 @@ flowchart LR
 
     CLI --> SB
     Desk --> SB
-    SB -->|"只放行回环 10808"| Proxy
+    SB -->|"公网经回环 10808"| Proxy
     Web -->|"SOCKS5 + 禁非代理 WebRTC"| Proxy
     Guard -.->|"lock.flag / 实时状态"| Proxy
     Proxy -->|"1. 预检模式、节点与规则"| Ctrl
     Proxy -->|"2. 建立上游连接"| Mixed
-    Proxy -->|"3. 转发前逐连接核对 chains"| Ctrl
+    Proxy -->|"3. 受保护目标转发前核对 chains"| Ctrl
     Mixed --> Node
 ```
 
 一次请求的检查顺序：
 
 1. **接入时**：向导对 `claude.ai`、`api.anthropic.com`、`js.stripe.com` 三个域名发起真实 TLS 探测，确认三条路由全部经过「绑定策略组 → 绑定节点」，且 `claude.ai/cdn-cgi/trace` 是目标地区（默认 `US`）的非 WARP 住宅出口，才允许保存。
-2. **每个新连接**：请求进入 `127.0.0.1:10808` 后，桥先确认 Mihomo 处于 `rule` 模式、绑定节点没被切换。拨号之后、转发任何应用层字节之前，它轮询 `/connections`（最多等 8 秒，兼容较慢的住宅拨号），核对这条连接对应的 `chains` 是否真的是「策略组 → 绑定节点」。不匹配就立刻 `DELETE /connections/<id>` 并返回失败。
+2. **每个新连接**：请求进入 `127.0.0.1:10808` 后，桥先确认 Mihomo 处于 `rule` 模式、绑定节点没被切换。对受保护目标，拨号之后、转发任何应用层字节之前，桥轮询 `/connections`（最多等 8 秒，兼容较慢的住宅拨号），核对这条连接对应的 `chains` 是否真的是「策略组 → 绑定节点」。不匹配就立刻 `DELETE /connections/<id>` 并返回失败。
 3. **持续监控**：运行期间每 30 秒复核一次策略组出口；守护（LaunchAgent）在锁死状态下关闭现有隧道，并把 CLI/IDE 启动入口接回包装器。
 
 ---
@@ -124,7 +139,7 @@ flowchart LR
 | **节点换绑** | 读取策略组内节点与延迟，一键切换并改绑；换绑核验失败自动回滚到原节点并可一键复制 Mihomo 防分裂覆写；展示 48h 出口漂移与清理前快照状态 |
 | **数据清理** | 统计并将网页安全版隔离目录、Claude Desktop 应用数据与指纹缓存、ShipIt 更新残留**默认移至系统废纸篓**（清空前可反悔，保留二次确认彻底删除）；清理前自动快照出口 IP，防范清理后撞旧 IP |
 | **手机小火箭** | 按 2026.12 核实版规则生成防漏用 Shadowrocket `.conf`（含遥测 `REJECT`、QUIC 阻断、官方生态/Stripe/KYC 锁组与 Anthropic 官方 IP 段）；支持局域网临时 HTTP 扫码导入，离开页面即销毁监听 |
-| **安全自检** | 七项穿透核验、目录读写基线对比、客户端连接归属证据、运行组件指纹、**主动负向探测**（直连 UDP/53 DNS、RFC 5389 STUN、公网 IPv6），支持**一键复制脱敏 Markdown 诊断报告** |
+| **安全自检** | 八项核验、目录读写基线对比、客户端连接归属证据、运行组件指纹、**主动负向探测**（直连 UDP/53 DNS、RFC 5389 STUN、公网 IPv6），支持**一键复制脱敏 Markdown 诊断报告** |
 | **项目权限** | 按项目目录细粒度放行：Git linked worktree 元数据、本机回环调试端口、登录钥匙串写入、Ego Lite；内置 `doctor` 实时诊断 |
 | **规则监控** | 每 5 秒采样 Mihomo 连接，审计 **35 个** Claude / 生态 / KYC / 反欺诈 / 遥测域名的 HTTPS 路由；带近 5 分钟双曲线流量图、域名热度表，以及**一键复制 Mihomo 防分裂覆写（YAML / JS）** |
 | **使用指南** | 换节点与防风控操作要点、**GitHub Release 轻量更新检查**（6h 缓存，只读展示不自动安装），以及 `bridge.log` / `guard.log` 双源实时日志控制台 |
@@ -226,16 +241,20 @@ CLI / IDE 沙盒由 `engine/profiles/` 下的 XNU Seatbelt 规则生成，共有
 
 | 档位 | 面板名称 | 大致范围 |
 | :--- | :--- | :--- |
-| `daily` | 零打扰 | 阻断硬件 UUID / 序列号、定位与 Wi-Fi 扫描、跨进程窥探；出网只允许专属通道端口；保留日常工作目录 |
-| `strict` | 通道锁定 | 在 `daily` 基础上：封禁 `~/.ssh`、`~/.gnupg`、`~/.aws`、`~/.kube`、浏览器 Cookie、LaunchServices 逃逸与网络枚举工具 |
-| `paranoid` | 全量隔离 | 原版一比一移植的零信任规则：只放行项目目录、白名单工具链与登录钥匙串，其余一律拒绝；需要从项目目录中启动 |
+| `daily` | 零打扰 | 日常目录、跨仓库和外置卷可用，保护私钥、云凭据、常用浏览器数据、消息与非登录钥匙串 |
+| `strict` | 通道锁定（默认） | 在日常档基础上限制 LaunchServices 与部分系统工具 |
+| `paranoid` | 全量隔离 | 仅开放项目和指定目录，本地 TCP 需要显式授权或经过验证的 IDE 端口 |
+
+`strict` 和 `daily` 取得 Mihomo 监听端口后，允许本地 TCP 开发服务，排除代理与控制器端口。静态规则单独运行时只开放通道。沙盒权限在进程启动时确定，更改档位或监听端口后需重新启动相关客户端。
+
+CLI 和桌面端可读取桌面、图片目录、用户目录内合规的自定义截图位置和系统临时目录。macOS 的文件访问授权仍然适用。原生工具支持常见的 PNG 剪贴板读取和新建临时文件，其他 AppleScript 仍由系统处理。
 
 ```bash
 python3 -B engine/channel.py sandbox --profile strict -- claude
 python3 -B engine/channel.py sandbox-test strict      # 逐条验证规则
 ```
 
-> `paranoid` 档默认拒绝写入 `~/.claude/settings.json`；如果用 `/model` 切换模型时保存失败，改用 `strict` 或 `daily`，或通过「项目权限」按需放开。
+> 三档都保护守护管理的 `~/.claude/settings.json`，请从沙盒外修改该文件。
 
 ---
 
@@ -248,6 +267,9 @@ python3 -B engine/channel.py sandbox-test strict      # 逐条验证规则
 
 ~/.local/share/claude-channel/
   state.json            # 最近一次核验结果
+  browser-launch.json   # 专属 Chrome 的 PID、启动时间、时区和端口
+  guard-network.sb      # 守护生成的本地 TCP 规则
+  engine/tools/         # 原生剪贴板工具和 osascript 入口
   status.json           # 原版契约：{unlocked, masked_outbound, updated_at}
   exit_history.json     # 48h 出口 IP/地区历史（0600，不含账号凭据）
   pre_reset_exits.json  # 数据清理前出口 IP 快照（0600，用于撞旧 IP 告警）
@@ -266,7 +288,7 @@ LaunchAgent：`app.alma.claude-channel`（通道常驻）与 `app.alma.claude-ch
 ## 安全边界
 
 - **保护范围**：fail-closed 核验只作用于**经过 `127.0.0.1:10808`** 的连接。没经过通道、也没开守护的进程（例如手动打开的终端）不受约束。
-- **落地路由仍由 Mihomo 决定**：`10808` 转发到混合端口，最终走哪个组取决于 Mihomo 的规则。逐连接核验会拦截走错组的连接，但**最好还是把 Claude 相关域名在前面锁进一个固定策略组**（见上面的 `prepend` 规则）。
+- **落地路由仍由 Mihomo 决定**：`10808` 转发到混合端口，最终走哪个组取决于 Mihomo 的规则。逐连接核验会拦截走错组的受保护连接，但**最好还是把 Claude 相关域名在前面锁进一个固定策略组**（见上面的 `prepend` 规则）。
 - **只拦新连接**：模式切换或节点变化时，桥会关闭正在跑的隧道；但正在传输中的长连接在被关闭前可能已经发出少量数据。
 - **只读配置**：不修改你的订阅 YAML；只有你点「切换并绑定」时才会切换所选策略组节点。
 - **Ego Lite 与钥匙串授权**：在「项目权限」里为某个目录开 Ego Lite 属于显式豁免——浏览器和外部 Node 进程在沙盒之外，不走 `10808`，请只在信任的工作区开启。
@@ -296,7 +318,7 @@ A：`~/.local/share/claude-channel/bridge.log`（桥）和 `guard.log`（守护�
 A：先在面板关掉「守护」和「开机自启」（或 `channel.py guard off`、`channel.py autostart off`、`channel.py down`），然后把 `/Applications/Claude 专属通道.app` 拖到废纸篓。如需清掉配置与状态，再删 `~/.config/alma/claude-channel` 和 `~/.local/share/claude-channel`。
 
 **Q：`run -- claude` 或 `/model` 保存设置失败？**
-A：`paranoid` 档会拒绝写入 `~/.claude/settings.json`。换用 `strict` / `daily` 档即可。
+A：三个档位都限制写入 `~/.claude/settings.json`。请从宿主终端修改设置并重新打开会话。
 
 ---
 
@@ -305,16 +327,25 @@ A：`paranoid` 档会拒绝写入 `~/.claude/settings.json`。换用 `strict` / 
 零第三方 Swift Package、零第三方 Python 包，只需要 macOS 原生 SDK 和 Python 3.9+：
 
 ```bash
-# 1. 运行 142 项回归测试
-PYTHONPATH=engine /usr/bin/python3 -B -m unittest discover -s tests
+# 1. 用临时用户目录运行 157 项回归测试
+(
+  set -e
+  box=$(mktemp -d)
+  trap 'rm -rf "$box"' EXIT
+  export HOME="$box/home"
+  export CLAUDE_CHANNEL_CONFIG="$HOME/.config/alma/claude-channel/config.json"
+  export CLAUDE_CHANNEL_STATE="$HOME/.local/share/claude-channel"
+  mkdir -p "$CLAUDE_CHANNEL_STATE" "${CLAUDE_CHANNEL_CONFIG%/*}"
+  PYTHONPATH=engine /usr/bin/python3 -B -m unittest discover -s tests
+)
 
 # 2. 本机 ad-hoc 构建 .app 与 DMG（输出到 build/ 和 outputs/）
 bash build.sh
 
 # 3. 校验签名与镜像
 codesign --verify --deep --strict "build/Claude 专属通道.app"
-hdiutil verify "outputs/Claude专属通道-v3.40-mihomo.dmg"
-shasum -a 256 "outputs/Claude专属通道-v3.40-mihomo.dmg"
+hdiutil verify "outputs/Claude专属通道-v3.50-mihomo.dmg"
+shasum -a 256 "outputs/Claude专属通道-v3.50-mihomo.dmg"
 ```
 
 如需 Developer ID 签名并提交 Apple 公证：
@@ -352,9 +383,10 @@ bash build.sh
 │   ├── negative_probe.py       # 主动负向探测（直连 UDP/53 DNS、STUN、IPv6）
 │   ├── diag_report.py          # 脱敏 Markdown 综合诊断报告聚合与导出
 │   ├── update_check.py         # GitHub Release 轻量只读更新检查（6h 缓存）
+│   ├── bridge_policy.py        # 代理目标分类与本地地址拦截
 │   └── profiles/               # daily / strict / paranoid Seatbelt 规则 + selftest
 ├── daemon/                     # LaunchAgent 守护与 CLI 包装器、Desktop/Updater 规则
-├── tests/                      # 142 项回归测试（unittest）
+├── tests/                      # 157 项回归测试（unittest）
 ├── tools/                      # 图标生成器（makeicon.swift）与本地辅助脚本
 ├── upstream-ref/               # 原版应用参考材料（仅历史对照，不参与构建）
 ├── build.sh                    # 编译、图标、签名/公证、DMG 打包
@@ -366,7 +398,7 @@ bash build.sh
 
 ## 版本与文档
 
-- 最新发布：[v3.40 (Build 340)](https://github.com/Left2y/claude-channel/releases/latest) — DMG、`.app.zip` 和 `SHA256SUMS.txt`
+- 最新发布：[v3.50 (Build 350)](https://github.com/Left2y/claude-channel/releases/latest) — DMG、`.app.zip` 和 `SHA256SUMS.txt`
 - 技术规格：[SPEC.md](./SPEC.md)
 - 逐版本验收记录：[HANDOFF.md](./HANDOFF.md)
 
@@ -380,4 +412,4 @@ bash build.sh
 
 ## English
 
-**Claude Channel** is a macOS (Apple Silicon) proxy gateway for Claude Code, Claude Desktop and web sessions. It sits on `127.0.0.1:10808`, binds to a single residential node in Clash Party / Clash Verge Rev / Mihomo, verifies every connection's real proxy chain before forwarding, re-checks `claude.ai/cdn-cgi/trace`, and fails closed when the node, mode or egress doesn't match. It ships with a SwiftUI control panel, per-project XNU Seatbelt sandbox profiles (daily / strict / paranoid), route auditing for 35 Claude/KYC/telemetry domains, one-click Mihomo YAML/JS anti-split override generation, 48-hour exit history with post-reset IP collision alerts, active negative probing (direct UDP/53 DNS, STUN, IPv6), redacted Markdown diagnostic reports, trash-based data cleanup, a Shadowrocket config generator, and a read-only GitHub Release update checker. No third-party dependencies; requires macOS 13+, Python 3.9+, and a running Mihomo core. README and UI are in Chinese.
+**Claude Channel** is a macOS (Apple Silicon) proxy gateway for Claude Code, Claude Desktop and web sessions. It sits on `127.0.0.1:10808`, binds to a single residential node in Clash Party / Clash Verge Rev / Mihomo, verifies the proxy chain for protected destinations before forwarding, routes other public traffic according to the configured Mihomo rules by default, re-checks `claude.ai/cdn-cgi/trace`, and fails closed when the node, mode or egress doesn't match. It ships with a SwiftUI control panel, per-project XNU Seatbelt sandbox profiles (daily / strict / paranoid), route auditing for 35 Claude/KYC/telemetry domains, one-click Mihomo YAML/JS anti-split override generation, 48-hour exit history with post-reset IP collision alerts, active negative probing (direct UDP/53 DNS, STUN, IPv6), redacted Markdown diagnostic reports, trash-based data cleanup, a Shadowrocket config generator, and a read-only GitHub Release update checker. No third-party dependencies; requires macOS 13+, Python 3.9+, and a running Mihomo core. README and UI are in Chinese.

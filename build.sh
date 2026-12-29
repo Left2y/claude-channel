@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 
 APP_NAME="Claude 专属通道"
 BUNDLE_ID="app.alma.claude-channel-1to1"
-VERSION="3.40"
+VERSION="3.50"
 umask 022
 BUILD="build"
 DMG_NAME="Claude专属通道-v${VERSION}-mihomo.dmg"
@@ -23,12 +23,15 @@ WORK=$(mktemp -d "$BUILD/.package.XXXXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 APP="$WORK/$APP_NAME.app"
 RES="$APP/Contents/Resources"
-mkdir -p "$APP/Contents/MacOS" "$RES/profiles" "$RES/daemon/profiles"
+mkdir -p "$RES/tools" "$APP/Contents/MacOS" "$RES/profiles" "$RES/daemon/profiles"
 
 echo "==> 2/6 编译界面"
 swiftc -parse-as-library -O -target arm64-apple-macos13.0 \
     -o "$APP/Contents/MacOS/ClaudeChannel" \
     App/*.swift App/Views/*.swift
+
+swiftc -O -target arm64-apple-macos13.0 tools/claude_pasteboard.swift -o "$RES/tools/claude-pasteboard"
+install -m 755 tools/osascript "$RES/tools/"
 
 echo "==> 3/6 图标"
 swiftc -O -o "$WORK/makeicon" tools/makeicon.swift
@@ -46,7 +49,7 @@ iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 
 echo "==> 4/6 资源（引擎 + 沙盒 + 守护）"
 install -m 755 engine/channel.py "$RES/"
-install -m 644 engine/{mihomo,project_permissions,doctor,client_evidence,policy_evidence,runtime_evidence,clash_override,exit_history,negative_probe,diag_report,update_check}.py "$RES/"
+install -m 644 engine/{bridge_policy,mihomo,project_permissions,doctor,client_evidence,policy_evidence,runtime_evidence,clash_override,exit_history,negative_probe,diag_report,update_check}.py "$RES/"
 install -m 644 engine/profiles/claude_{daily,strict,paranoid}.sb "$RES/profiles/"
 install -m 755 engine/profiles/selftest.py "$RES/profiles/"
 install -m 755 daemon/{claude_cli_sandbox.sh,claude_ip_guard.py} "$RES/daemon/"
@@ -65,7 +68,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
-  <key>CFBundleVersion</key><string>340</string>
+  <key>CFBundleVersion</key><string>350</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
   <key>NSHighResolutionCapable</key><true/>
@@ -80,11 +83,14 @@ plutil -create xml1 "$ENTITLEMENTS"
 plutil -insert 'com\.apple\.security\.automation\.apple-events' -bool YES "$ENTITLEMENTS"
 SIGN_ARGS=(--force --options runtime --entitlements "$ENTITLEMENTS")
 if [[ -n ${SIGN_IDENTITY:-} ]]; then
+  codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$RES/tools/claude-pasteboard"
   codesign "${SIGN_ARGS[@]}" --timestamp --sign "$SIGN_IDENTITY" "$APP"
 else
+  codesign --force --options runtime --timestamp=none --sign - "$RES/tools/claude-pasteboard"
   codesign "${SIGN_ARGS[@]}" --timestamp=none --sign - "$APP"
   echo "本机构建使用 ad-hoc 签名。对外分发需要 Developer ID 签名与 Apple 公证。"
 fi
+codesign --verify --strict "$RES/tools/claude-pasteboard"
 codesign --verify --deep --strict "$APP"
 
 echo "==> 6/6 DMG"

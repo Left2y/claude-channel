@@ -310,7 +310,7 @@ struct ContentView: View {
         case .wipe: DataWipeView(store: store)
         case .rocket: ShadowrocketView(store: store)
         case .security: SecurityCheckView(store: store)
-        case .projectPermissions: ProjectPermissionsView()
+        case .projectPermissions: ProjectPermissionsView(store: store)
         case .routes: RoutesDashboardView(store: store)
         case .usage: UsageLogsView(store: store)
         }

@@ -123,11 +123,26 @@ def sysctl_probe(name):
     return f"size={sz.value}"
 
 
+def gethostuuid_probe():
+    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    buf = ctypes.create_string_buffer(16)
+    ts = (ctypes.c_long * 2)(0, 0)
+    ctypes.set_errno(0)
+    rc = libc.gethostuuid(buf, ctypes.byref(ts))
+    if rc != 0:
+        err = ctypes.get_errno()
+        if err in (errno.EPERM, errno.EACCES):
+            raise PermissionError(os.strerror(err))
+        raise OSError(err, os.strerror(err))
+    return buf.raw.hex()
+
+
 # ── 硬件指纹 ──────────────────────────────────────────────
 check("ioreg IOPlatformUUID",
       lambda: need_output(["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"], "IOPlatformUUID"),
       "block")
 check("sysctl kern.uuid", lambda: need_output(["/usr/sbin/sysctl", "-n", "kern.uuid"]), "block")
+check("syscall gethostuuid", gethostuuid_probe, "block")
 check("sysctl tcp.pcblist_n", lambda: sysctl_probe("net.inet.tcp.pcblist_n"), "block")
 check("sysctl tcp.pcblist64", lambda: sysctl_probe("net.inet.tcp.pcblist64"), "block")
 check("nvram -p", lambda: need_output(["/usr/sbin/nvram", "-p"]), "block")

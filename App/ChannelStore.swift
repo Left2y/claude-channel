@@ -336,10 +336,27 @@ final class ChannelStore: ObservableObject {
     private var confRequest = UUID()
     private var readingStatus = false
     private var needsStatusRefresh = false
+    private var mutationSeq: UInt64 = 0
+    private static let settingMutationIds: Set<String> = [
+        "set_profile", "bridge_policy", "follow_switch", "set_tz", "randomize_port"
+    ]
 
     struct CmdResult {
         let code: Int32
         let text: String
+        let stderr: String
+
+        init(code: Int32, text: String, stderr: String = "") {
+            self.code = code
+            self.text = text
+            self.stderr = stderr
+        }
+
+        var errorText: String {
+            let err = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !err.isEmpty { return err }
+            return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
     }
 
     init() {
@@ -432,24 +449,57 @@ final class ChannelStore: ObservableObject {
         return p
     }
 
-    static func callSync(_ args: [String]) -> CmdResult {
+    static func callSync(_ args: [String], timeout: TimeInterval = 25) -> CmdResult {
         guard let p = makeProcess(args) else {
-            return CmdResult(code: 127, text: Self.pythonMissingMessage)
+            return CmdResult(code: 127, text: "", stderr: Self.pythonMissingMessage)
         }
-        return execute(p)
+        return execute(p, timeout: timeout)
     }
 
-    private static func execute(_ p: Process) -> CmdResult {
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = pipe
-        do { try p.run() } catch { return CmdResult(code: -1, text: error.localizedDescription) }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        return CmdResult(code: p.terminationStatus, text: String(data: data, encoding: .utf8) ?? "")
+    private static func execute(_ p: Process, timeout: TimeInterval = 25) -> CmdResult {
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        p.standardOutput = outPipe
+        p.standardError = errPipe
+        let done = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in done.signal() }
+        do { try p.run() } catch {
+            p.terminationHandler = nil
+            return CmdResult(code: -1, text: "", stderr: error.localizedDescription)
+        }
+        var outData = Data()
+        var errData = Data()
+        let ioGroup = DispatchGroup()
+        ioGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            ioGroup.leave()
+        }
+        ioGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            ioGroup.leave()
+        }
+        var timedOut = false
+        if done.wait(timeout: .now() + timeout) == .timedOut {
+            timedOut = true
+            if p.isRunning { p.terminate() }
+            if done.wait(timeout: .now() + 1.0) == .timedOut, p.isRunning {
+                kill(p.processIdentifier, SIGKILL)
+                _ = done.wait(timeout: .now() + 1.0)
+            }
+        }
+        _ = ioGroup.wait(timeout: .now() + 2.0)
+        let outStr = String(data: outData, encoding: .utf8) ?? ""
+        let errStr = String(data: errData, encoding: .utf8) ?? ""
+        if timedOut {
+            let msg = errStr.isEmpty ? "命令执行超时（>\(Int(timeout))s）" : errStr
+            return CmdResult(code: 124, text: outStr, stderr: msg)
+        }
+        return CmdResult(code: p.terminationStatus, text: outStr, stderr: errStr)
     }
 
-    private static func callSetup(_ action: SetupAction, request: SetupRequest?) -> SetupResponse {
+    private static func callSetup(_ action: SetupAction, request: SetupRequest?, timeout: TimeInterval = 25) -> SetupResponse {
         let fallback = SetupResponse(ok: false, error: "无法读取配置向导的结果。请重试；如果仍然失败，请确认应用资源完整。")
         guard let process = makeProcess(["setup", action.rawValue]) else {
             return SetupResponse(ok: false, error: Self.pythonMissingMessage)
@@ -472,14 +522,31 @@ final class ChannelStore: ObservableObject {
                     return fallback
                 }
             }
+            let done = DispatchSemaphore(value: 0)
+            process.terminationHandler = { _ in done.signal() }
             try process.run()
+            var data = Data()
+            let ioGroup = DispatchGroup()
+            ioGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                data = output.fileHandleForReading.readDataToEndOfFile()
+                ioGroup.leave()
+            }
             if let input, let payload {
                 // setup 先读取 JSON 到 EOF，随后才输出结果。凭据只通过这个匿名管道传递。
                 try? input.fileHandleForWriting.write(contentsOf: payload)
                 try? input.fileHandleForWriting.close()
             }
-            let data = output.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
+            if done.wait(timeout: .now() + timeout) == .timedOut {
+                if process.isRunning { process.terminate() }
+                if done.wait(timeout: .now() + 1.0) == .timedOut, process.isRunning {
+                    kill(process.processIdentifier, SIGKILL)
+                    _ = done.wait(timeout: .now() + 1.0)
+                }
+                _ = ioGroup.wait(timeout: .now() + 1.0)
+                return SetupResponse(ok: false, error: "配置向导响应超时（>\(Int(timeout))s），请检查代理内核状态后重试。")
+            }
+            _ = ioGroup.wait(timeout: .now() + 2.0)
             let decoder = JSONDecoder()
             decoder.keyDecodingStrategy = .convertFromSnakeCase
             let response = try decoder.decode(SetupResponse.self, from: data)
@@ -495,12 +562,14 @@ final class ChannelStore: ObservableObject {
 
     func runSetup(_ action: SetupAction, request: SetupRequest? = nil, completion: @escaping (SetupResponse) -> Void) {
         guard !isRunning(action.id) else { return }
+        if action == .save { mutationSeq &+= 1 }
         activeActions.insert(action.id)
         DispatchQueue.global(qos: .userInitiated).async {
             let response = Self.callSetup(action, request: request)
             DispatchQueue.main.async {
                 self.activeActions.remove(action.id)
                 if action == .save {
+                    self.mutationSeq &+= 1
                     self.refreshStatus()
                     self.loadLogs()
                     self.refreshNodes()
@@ -537,16 +606,18 @@ final class ChannelStore: ObservableObject {
         completion: ((CmdResult) -> Void)? = nil
     ) {
         guard !activeActions.contains(id) else { return }
+        if Self.settingMutationIds.contains(id) { mutationSeq &+= 1 }
         activeActions.insert(id)
         DispatchQueue.global(qos: .userInitiated).async {
             let r = self.call(args)
             DispatchQueue.main.async {
                 self.activeActions.remove(id)
+                if Self.settingMutationIds.contains(id) { self.mutationSeq &+= 1 }
                 if r.code == 0 {
                     self.markDone(id)
                     self.showToast(.success, okText)
                 } else {
-                    let trimmed = r.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let trimmed = r.errorText
                     let summary = trimmed.isEmpty ? "命令返回退出码 \(r.code)" : String(trimmed.prefix(180))
                     self.showToast(.error, "操作失败", detail: summary)
                 }
@@ -608,21 +679,31 @@ final class ChannelStore: ObservableObject {
         }
     }
 
+    private var hasActiveSettingMutation: Bool {
+        !Self.settingMutationIds.isDisjoint(with: activeActions) || isBindingNode
+    }
+
     func refreshStatus() {
         if readingStatus {
             needsStatusRefresh = true
             return
         }
         readingStatus = true
+        let seq = mutationSeq
         DispatchQueue.global(qos: .utility).async {
             let r = self.call(["status", "--json"])
             let parsed = self.decode(r.text, ChannelStatus.self, label: "ChannelStatus")
             let runtime = Self.resolvePython3(recheck: r.code == -1 || r.code == 127)
             DispatchQueue.main.async {
                 if self.pythonPath != runtime { self.pythonPath = runtime }
-                self.status = parsed
-                if let parsed {
-                    self.applyStatusSettings(parsed)
+                let stale = (seq != self.mutationSeq) || self.hasActiveSettingMutation
+                if !stale {
+                    self.status = parsed
+                    if let parsed {
+                        self.applyStatusSettings(parsed)
+                    }
+                } else if !self.hasActiveSettingMutation {
+                    self.needsStatusRefresh = true
                 }
                 self.readingStatus = false
                 if self.needsStatusRefresh {
@@ -680,7 +761,7 @@ final class ChannelStore: ObservableObject {
                         self.markDone(id)
                         self.showToast(.success, "节点列表已刷新")
                     } else {
-                        self.showToast(.error, "无法刷新节点", detail: nl?.error ?? String(r.text.prefix(160)))
+                        self.showToast(.error, "无法刷新节点", detail: nl?.error ?? String(r.errorText.prefix(160)))
                     }
                 }
             }
@@ -705,7 +786,7 @@ final class ChannelStore: ObservableObject {
                         self.showToast(cr.passed && r.code == 0 ? .success : .warning,
                                        cr.passed && r.code == 0 ? "安全核验已通过" : "安全核验已完成，有项目需关注")
                     } else {
-                        self.showToast(.error, "核验失败", detail: cr?.error ?? String(r.text.prefix(160)))
+                        self.showToast(.error, "核验失败", detail: cr?.error ?? String(r.errorText.prefix(160)))
                     }
                 }
                 self.checks = cr?.items ?? []
@@ -761,7 +842,8 @@ final class ChannelStore: ObservableObject {
                 if result.code == 0 && !result.text.isEmpty {
                     self.confText = result.text
                 } else {
-                    self.confError = result.text.isEmpty ? "无法生成配置。" : String(result.text.prefix(180))
+                    let msg = result.errorText
+                    self.confError = msg.isEmpty ? "无法生成配置。" : String(msg.prefix(180))
                 }
             }
         }
@@ -839,11 +921,13 @@ final class ChannelStore: ObservableObject {
             syncingSandboxSelection = false
             return
         }
+        mutationSeq &+= 1
         activeActions.insert(actionId)
         DispatchQueue.global(qos: .userInitiated).async {
             let result = self.call(["profile", profile])
             DispatchQueue.main.async {
                 self.activeActions.remove(actionId)
+                self.mutationSeq &+= 1
                 if result.code == 0 {
                     self.daemonSandboxProfile = profile
                     self.markDone(actionId)
@@ -855,7 +939,7 @@ final class ChannelStore: ObservableObject {
                 self.syncingSandboxSelection = true
                 self.sandbox = previous
                 self.syncingSandboxSelection = false
-                let detail = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let detail = result.errorText
                 self.showToast(
                     .error,
                     "守护沙盒档位未更新",
@@ -874,12 +958,14 @@ final class ChannelStore: ObservableObject {
             syncingBridgePolicy = false
             return
         }
+        mutationSeq &+= 1
         activeActions.insert(actionId)
         let policy = allowThirdParty ? "allow" : "restricted"
         DispatchQueue.global(qos: .userInitiated).async {
             let result = self.call(["bridge-policy", policy])
             DispatchQueue.main.async {
                 self.activeActions.remove(actionId)
+                self.mutationSeq &+= 1
                 if result.code == 0 {
                     self.markDone(actionId)
                     self.showToast(.success, allowThirdParty
@@ -892,7 +978,7 @@ final class ChannelStore: ObservableObject {
                 self.syncingBridgePolicy = true
                 self.bridgeAllowThirdParty = previous
                 self.syncingBridgePolicy = false
-                let detail = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let detail = result.errorText
                 self.showToast(
                     .error,
                     "MCP 公网访问策略未更新",
@@ -911,11 +997,13 @@ final class ChannelStore: ObservableObject {
             syncingFollowSwitch = false
             return
         }
+        mutationSeq &+= 1
         activeActions.insert(actionId)
         DispatchQueue.global(qos: .userInitiated).async {
             let result = self.call(["follow-switch", enabled ? "on" : "off"])
             DispatchQueue.main.async {
                 self.activeActions.remove(actionId)
+                self.mutationSeq &+= 1
                 if result.code == 0 {
                     self.markDone(actionId)
                     self.showToast(.success, enabled
@@ -927,7 +1015,7 @@ final class ChannelStore: ObservableObject {
                 self.syncingFollowSwitch = true
                 self.followGroupSwitch = previous
                 self.syncingFollowSwitch = false
-                let detail = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let detail = result.errorText
                 self.showToast(
                     .error,
                     "节点跟随策略未更新",
@@ -969,18 +1057,20 @@ final class ChannelStore: ObservableObject {
         bindingTarget = node
         bindingSwitchFirst = switchFirst
         bindingResult = nil
+        mutationSeq &+= 1
         activeActions.insert(id)
         DispatchQueue.global(qos: .userInitiated).async {
             let result = self.call(args)
             let outcome = self.decode(result.text, NodeBindResult.self, label: "NodeBindResult")
             DispatchQueue.main.async {
                 self.activeActions.remove(id)
+                self.mutationSeq &+= 1
                 self.bindingResult = outcome
                 if result.code == 0, let outcome, outcome.ok {
                     self.markDone(id)
                     self.showToast(.success, "已绑定「\(node)」")
                 } else if outcome == nil {
-                    self.showToast(.error, "换绑未完成", detail: String(result.text.prefix(240)))
+                    self.showToast(.error, "换绑未完成", detail: String(result.errorText.prefix(240)))
                 }
                 self.refreshStatus()
                 self.refreshNodes()
@@ -1012,12 +1102,14 @@ final class ChannelStore: ObservableObject {
     func randomizePort() {
         let actionId = "randomize_port"
         guard !activeActions.contains(actionId) else { return }
+        mutationSeq &+= 1
         activeActions.insert(actionId)
         DispatchQueue.global(qos: .userInitiated).async {
             let result = self.call(["port", "--randomize", "--json"])
             let parsed = self.decode(result.text, PortChangeResult.self, label: "PortChangeResult")
             DispatchQueue.main.async {
                 self.activeActions.remove(actionId)
+                self.mutationSeq &+= 1
                 if result.code == 0, let parsed, parsed.ok, let listen = parsed.listen {
                     self.markDone(actionId)
                     let detail = parsed.browserRestartRequired == true
@@ -1025,7 +1117,7 @@ final class ChannelStore: ObservableObject {
                         : (parsed.restarted == true ? "已平滑重启后台通道并同步守护配置。" : "已保存新的监听端口。")
                     self.showToast(.success, "通道端口已更换为 \(listen)", detail: detail)
                 } else {
-                    let detail = parsed?.error ?? result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let detail = parsed?.error ?? result.errorText
                     self.showToast(
                         .error,
                         "更换通道端口失败",
@@ -1055,14 +1147,14 @@ final class ChannelStore: ObservableObject {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
             p.arguments = ["-e", script, tz]
-            let result = Self.execute(p)
+            let result = Self.execute(p, timeout: 120)
             DispatchQueue.main.async {
                 self.activeActions.remove(actionId)
                 if result.code == 0 {
                     self.markDone(actionId)
                     self.showToast(.success, "系统时区已同步为 \(label)")
                 } else {
-                    self.showToast(.warning, "未同步系统时区", detail: result.text)
+                    self.showToast(.warning, "未同步系统时区", detail: result.errorText)
                 }
             }
         }
@@ -1110,7 +1202,7 @@ final class ChannelStore: ObservableObject {
                 if result.code == 0 {
                     self.showToast(.success, "启动命令已发送到终端", detail: "核验结果将显示在终端窗口中。")
                 } else {
-                    self.showToast(.error, "无法打开终端", detail: "请检查系统设置中的自动化权限。\(result.text)")
+                    self.showToast(.error, "无法打开终端", detail: "请检查系统设置中的自动化权限。\(result.errorText)")
                 }
             }
         }
@@ -1118,7 +1210,7 @@ final class ChannelStore: ObservableObject {
 
     func copyTerminalProxy() {
         withVerifiedChannel(action: "copy_proxy") { endpoint, tz in
-            let command = "export HTTP_PROXY=http://\(endpoint) HTTPS_PROXY=http://\(endpoint) ALL_PROXY=socks5h://\(endpoint) TZ=\(tz) LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8"
+            let command = "export HTTP_PROXY=http://\(endpoint) HTTPS_PROXY=http://\(endpoint) ALL_PROXY=socks5h://\(endpoint) TZ=\(tz) LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"
             self.copyToPasteboard(command, toastTitle: "已复制终端代理与时区环境变量")
         }
     }
@@ -1146,6 +1238,23 @@ final class ChannelStore: ObservableObject {
         }
     }
 
+    private static func isChromeProcess(pid: Int32, chromePath: String) -> Bool {
+        guard pid > 1, (kill(pid, 0) == 0 || errno == EPERM) else { return false }
+        var buf = [CChar](repeating: 0, count: 4096)
+        let length = proc_pidpath(pid, &buf, UInt32(buf.count))
+        if length > 0 {
+            let live = URL(fileURLWithPath: String(cString: buf)).resolvingSymlinksInPath().path
+            let expected = URL(fileURLWithPath: chromePath).resolvingSymlinksInPath().path
+            return live == expected
+        }
+        if let app = NSRunningApplication(processIdentifier: pid),
+           let exe = app.executableURL?.resolvingSymlinksInPath().path {
+            let expected = URL(fileURLWithPath: chromePath).resolvingSymlinksInPath().path
+            return exe == expected
+        }
+        return false
+    }
+
     private func launchChrome(endpoint: String, timezone: String) {
         let chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
         guard FileManager.default.fileExists(atPath: chrome) else {
@@ -1157,8 +1266,8 @@ final class ChannelStore: ObservableObject {
         // That process retains the proxy and timezone it received at its first launch.
         let lock = (profile as NSString).appendingPathComponent("SingletonLock")
         if let owner = try? FileManager.default.destinationOfSymbolicLink(atPath: lock),
-           let suffix = owner.split(separator: "-").last, let pid = Int32(suffix), pid > 1,
-           (kill(pid, 0) == 0 || errno == EPERM) {
+           let suffix = owner.split(separator: "-").last, let pid = Int32(suffix),
+           Self.isChromeProcess(pid: pid, chromePath: chrome) {
             showToast(.info, "专属浏览器已在运行", detail: "请先退出专属浏览器，再重新打开以应用当前代理和时区。")
             return
         }
@@ -1191,7 +1300,7 @@ final class ChannelStore: ObservableObject {
                 DispatchQueue.global(qos: .utility).async {
                     let result = Self.callSync(["browser-record", String(pid), timezone, String(port)])
                     guard result.code != 0 else { return }
-                    let detail = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let detail = result.errorText
                     DispatchQueue.main.async {
                         self.showToast(
                             .warning,
@@ -1320,9 +1429,20 @@ final class ChannelStore: ObservableObject {
         guard !activeActions.contains(actionId) else { return }
         activeActions.insert(actionId)
         DispatchQueue.global(qos: .userInitiated).async {
-            // 清理前自动记录 48h 出口与当前出口 IP 快照，用于清理后撞旧 IP 防护
+            // 清理前自动记录 48h 出口与当前出口 IP 快照，用于清理后撞旧 IP 防护；快照失败则中止清理
             let snapRes = self.call(["reset-snapshot", "create", "--reason", "wipe_\(kind)", "--json"])
-            let snapshotSaved = (snapRes.code == 0)
+            guard snapRes.code == 0 else {
+                let detail = snapRes.errorText
+                DispatchQueue.main.async {
+                    self.activeActions.remove(actionId)
+                    self.showToast(
+                        .error,
+                        "清理前保存出口 IP 快照失败，已中止清理",
+                        detail: detail.isEmpty ? "命令返回退出码 \(snapRes.code)" : String(detail.prefix(180))
+                    )
+                }
+                return
+            }
 
             let fm = FileManager.default
             var removed = 0
@@ -1348,7 +1468,7 @@ final class ChannelStore: ObservableObject {
                 self.refreshStatus()
                 let title = kind == "web" ? "网页安全版数据"
                     : kind == "desktop" ? "桌面端数据与指纹" : "缓存与遥测残留"
-                let snapNote = snapshotSaved ? "；已自动保存清理前出口 IP 快照" : ""
+                let snapNote = "；已自动保存清理前出口 IP 快照"
                 guard failures.isEmpty else {
                     self.showToast(.error, "已处理 \(removed) 个路径，部分项目未能清理", detail: failures.joined(separator: "\n"))
                     return
@@ -1388,7 +1508,7 @@ final class ChannelStore: ObservableObject {
                         self.markDone(actionId)
                     }
                 } else {
-                    let msg = resp?.error ?? String(r.text.prefix(180))
+                    let msg = resp?.error ?? String(r.errorText.prefix(180))
                     self.showToast(.error, "生成覆写规则失败", detail: msg)
                 }
             }
@@ -1427,7 +1547,7 @@ final class ChannelStore: ObservableObject {
                         )
                     }
                 } else {
-                    let detail = String(r.text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(180))
+                    let detail = String(r.errorText.prefix(180))
                     self.probeError = detail.isEmpty ? "主动负向探测失败（退出码 \(r.code)）" : detail
                     if userInitiated {
                         self.showToast(.error, "主动负向探测失败", detail: self.probeError)
@@ -1453,7 +1573,8 @@ final class ChannelStore: ObservableObject {
                         self.markDone(actionId)
                     }
                 } else {
-                    self.showToast(.error, "导出诊断报告失败", detail: md.isEmpty ? "退出码 \(r.code)" : String(md.prefix(180)))
+                    let err = r.errorText
+                    self.showToast(.error, "导出诊断报告失败", detail: err.isEmpty ? "退出码 \(r.code)" : String(err.prefix(180)))
                 }
             }
         }
@@ -1465,7 +1586,7 @@ final class ChannelStore: ObservableObject {
             guard !isRunning(actionId) else { return }
             activeActions.insert(actionId)
         }
-        let current = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "3.50"
+        let current = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "3.53"
         var args = ["check-update", "--json", "--current", current]
         if force { args.append("--force") }
         DispatchQueue.global(qos: .utility).async {
@@ -1485,7 +1606,7 @@ final class ChannelStore: ObservableObject {
                             self.showToast(.success, "当前已是最新版本（v\(current)）")
                         }
                     } else {
-                        let detail = info?.error ?? String(r.text.prefix(160))
+                        let detail = info?.error ?? String(r.errorText.prefix(160))
                         self.showToast(.warning, "检查更新失败", detail: detail.isEmpty ? "请检查网络连接" : detail)
                     }
                 }

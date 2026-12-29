@@ -19,7 +19,9 @@
 (deny iokit-get-properties
   (iokit-property "IOPlatformUUID") (iokit-property "IOPlatformSerialNumber")
   (iokit-property "board-id") (iokit-property "serial-number") (iokit-property "ROM")
-  (iokit-property "MLB") (iokit-property "IOMACAddress") (iokit-property "UniqueChipID"))
+  (iokit-property "MLB") (iokit-property "IOMACAddress") (iokit-property "UniqueChipID")
+  (iokit-property "HIDIdleTime"))
+(deny syscall-unix (syscall-number 142))
 (deny sysctl-read
   (sysctl-name "hw.serialno")
   (sysctl-name "kern.uuid")
@@ -66,7 +68,11 @@
   (subpath (string-append (bundle-data "Saved Application State") ".savedState"))
   (subpath (home-path "/ClaudeWorkspace")) (subpath (home-path "/Documents"))
   (subpath (home-path "/Downloads")) (subpath (home-path "/.claude/projects"))
-  (literal (home-path "/.claude.json")) (subpath (home-path "/.local/state/claude")))
+  (literal (home-path "/.claude.json"))
+  (require-all
+    (subpath (param "HOME_DIR"))
+    (regex #"/[.]claude[.]json([.][-A-Za-z0-9_]+)+$"))
+  (subpath (home-path "/.local/state/claude")))
 ;; Screenshots are readable. The app's native temp directory is already outside HOME.
 (allow file-read*
   (subpath (string-append (param "HOME_DIR") "/Desktop"))

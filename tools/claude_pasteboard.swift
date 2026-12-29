@@ -30,11 +30,33 @@ func request(_ args: [String]) -> Request? {
     return .file(String(script[range]))
 }
 
+let maxImageBytes = 32 * 1024 * 1024
+
 func png(_ board: NSPasteboard) -> Data? {
-    if let data = board.data(forType: .png) { return data }
-    guard let data = board.data(forType: .tiff),
-          let bitmap = NSBitmapImageRep(data: data) else { return nil }
-    return bitmap.representation(using: .png, properties: [:])
+    if let data = board.data(forType: .png) {
+        return data.count <= maxImageBytes ? data : nil
+    }
+    guard let data = board.data(forType: .tiff), data.count <= maxImageBytes * 2,
+          let bitmap = NSBitmapImageRep(data: data),
+          let rendered = bitmap.representation(using: .png, properties: [:]),
+          rendered.count <= maxImageBytes else { return nil }
+    return rendered
+}
+
+func upperHex(_ data: Data) -> String {
+    let digits: [UInt8] = Array("0123456789ABCDEF".utf8)
+    var out = [UInt8](repeating: 0, count: data.count * 2)
+    out.withUnsafeMutableBufferPointer { dst in
+        data.withUnsafeBytes { raw in
+            let src = raw.bindMemory(to: UInt8.self)
+            for i in 0..<src.count {
+                let b = Int(src[i])
+                dst[i * 2] = digits[b >> 4]
+                dst[i * 2 + 1] = digits[b & 0x0F]
+            }
+        }
+    }
+    return String(decoding: out, as: UTF8.self)
 }
 
 func writeTemporary(_ data: Data, path: String) throws {
@@ -79,7 +101,7 @@ if args == ["--selftest"] {
         print(image.map { "«class PNGf», \($0.count)" } ?? "")
     case .hex:
         guard let data = image else { exit(1) }
-        print("«data PNGf" + data.map { String(format: "%02X", $0) }.joined() + "»")
+        print("«data PNGf" + upperHex(data) + "»")
     case .png:
         guard let data = image else { exit(1) }
         FileHandle.standardOutput.write(data)

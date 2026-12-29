@@ -217,7 +217,7 @@ def collect_report(core, cfg, *, project=None, profile="paranoid", cached_checks
         "tz_mismatch": False,
     }
     meta = {
-        "app_version": getattr(core, "APP_VERSION", "3.52"),
+        "app_version": getattr(core, "APP_VERSION", "3.53"),
         "generated_at": datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "ts": now,
         "platform": platform.platform(),
@@ -231,6 +231,7 @@ def collect_report(core, cfg, *, project=None, profile="paranoid", cached_checks
         "tz_source": tz_info.get("tz_source", ""),
         "ip_tz": tz_info.get("ip_tz", ""),
         "colo_tz": tz_info.get("colo_tz", ""),
+        "inferred_tz": tz_info.get("inferred_tz") or tz_info.get("ip_tz") or tz_info.get("colo_tz") or "",
         "tz_mismatch": bool(tz_info.get("tz_mismatch")),
         "follow_group_switch": cfg.get("follow_group_switch", True) is True,
         "profile": profile,
@@ -270,7 +271,7 @@ def render_markdown(report, *, extra_usernames=None):
     meta = report.get("meta") or {}
     errors = report.get("errors") or {}
     lines = [
-        f"# Claude 专属通道 脱敏诊断报告 (v{meta.get('app_version', '3.52')})",
+        f"# Claude 专属通道 脱敏诊断报告 (v{meta.get('app_version', '3.53')})",
         "",
         f"- 生成时间（UTC）：`{meta.get('generated_at', '')}`",
         f"- 系统 / 架构：`{meta.get('platform', '')}` (`{meta.get('machine', '')}`)",
@@ -278,7 +279,9 @@ def render_markdown(report, *, extra_usernames=None):
         f"- 策略组 / 绑定节点：`{meta.get('group', '')}` → `{meta.get('bound_node') or '未绑定'}`",
         f"- 本机通道 / 时区：`{meta.get('listen', '')}` / `{meta.get('tz', '')}`"
         + (f"（{'自动' if meta.get('tz_mode') == 'auto' else '手动'}"
-           + (f"，与出口推断 {meta.get('colo_tz')} 不一致" if meta.get("tz_mismatch") and meta.get("colo_tz") else "")
+           + (f" · 来源 {meta.get('tz_source')}" if meta.get("tz_source") else "")
+           + (f"，与出口推断 {meta.get('inferred_tz') or meta.get('colo_tz')} 不一致"
+              if meta.get("tz_mismatch") and (meta.get("inferred_tz") or meta.get("colo_tz")) else "")
            + "）" if meta.get("tz_mode") else ""),
         f"- 检查沙盒档位：`{meta.get('profile', 'paranoid')}`"
         + (f"（项目：`{meta.get('project')}`）" if meta.get("project") else ""),

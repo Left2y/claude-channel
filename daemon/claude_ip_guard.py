@@ -240,7 +240,10 @@ def enforce_wrappers(cfg):
         extensions = HOME / directory / 'extensions'
         if extensions.is_dir() and any(extensions.glob('anthropic.claude-code-*')):
             settings = HOME / f'Library/Application Support/{app}/User/settings.json'
-            core.apply_guard_settings(str(settings), {'claudeCode.claudeProcessWrapper': str(WRAPPER)})
+            try:
+                core.apply_guard_settings(str(settings), {'claudeCode.claudeProcessWrapper': str(WRAPPER)}, jsonc=True)
+            except (OSError, ValueError) as err:
+                log(f'跳过异常 IDE 配置 {settings}：{err}')
 
 
 def enforce_sessions(cfg, state):
@@ -323,7 +326,8 @@ def check_route(cfg, state):
         raise ValueError('当前节点与绑定节点不匹配')
     now = time.monotonic()
     if state.last_verify is None or now - state.last_verify >= cfg['verify_interval']:
-        result = core.verify(cfg, **options)
+        verify_opts = {'secret': '', 'persist': False} if DRY_RUN else {}
+        result = core.verify(cfg, **verify_opts)
         if result.get('ok') is not True or result.get('node') != bound or not result.get('ip'):
             raise ValueError('真实出口核验未通过')
         if not DRY_RUN:
@@ -368,22 +372,27 @@ def enforce_policy(state):
         node = check_route(cfg, state)
         if not DRY_RUN:
             enforce_sessions(cfg, state)
-            if state.last_heartbeat is None or now - state.last_heartbeat >= 5 or not STATUS_PATH.exists():
+            hb_now = time.monotonic()
+            if state.last_heartbeat is None or hb_now - state.last_heartbeat >= 5 or not STATUS_PATH.exists():
                 write_status(True, node)
-                state.last_heartbeat = now
+                state.last_heartbeat = hb_now
             LOCK_FLAG.unlink(missing_ok=True)
         result = (True, node, '')
     except Exception as error:
         reason = str(error) or type(error).__name__
         state.last_verify = state.last_heartbeat = None
         if not DRY_RUN:
+            trans = core.active_transition()
+            lock_reason = f'正在切换通道端口或节点（{trans}）' if trans else reason
+            reason = lock_reason
             try:
-                lock(reason)
+                lock(lock_reason)
             finally:
-                try:
-                    stop_sessions(user_sessions())
-                except Exception as stop_error:
-                    log(f'停止会话失败：{stop_error}')
+                if not trans:
+                    try:
+                        stop_sessions(user_sessions())
+                    except Exception as stop_error:
+                        log(f'停止会话失败：{stop_error}')
         result = (False, '', reason)
     if result != state.last_result:
         log('通道已解锁' if result[0] else f'通道已锁定：{result[2]}')

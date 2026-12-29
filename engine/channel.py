@@ -65,7 +65,7 @@ import mihomo
 import project_permissions
 import runtime_evidence
 
-APP_VERSION = "3.52"
+APP_VERSION = "3.53"
 
 HOME = os.path.expanduser("~")
 CFG_DIR = os.path.join(HOME, ".config/alma/claude-channel")
@@ -155,7 +155,7 @@ DEFAULTS = {
     "upstream_host": "127.0.0.1",
     "upstream_port": 7890,
     # 节点判定：必须命中 allow，且不能命中 deny
-    "node_allow": r"(美国家宽|America\s*\d*\s*[｜|].*(?:ATT|COX|RCN|Frontier|T-Mobile|Verizon|Comcast|Xfinity|Spectrum|Charter|Optimum|家宽)|(?:US|USA|United\s*States).*(?:ATT|COX|RCN|Frontier|T-Mobile|Verizon|Comcast|Xfinity|Spectrum|Charter|Optimum|家宽|Residential|住宅)|Residential|住宅IP)",
+    "node_allow": r"(美国家宽|US-PC-Elite|PC-Elite|America\s*\d*\s*[｜|].*(?:ATT|COX|RCN|Frontier|T-Mobile|Verizon|Comcast|Xfinity|Spectrum|Charter|Optimum|家宽)|(?:US|USA|United\s*States).*(?:ATT|COX|RCN|Frontier|T-Mobile|Verizon|Comcast|Xfinity|Spectrum|Charter|Optimum|家宽|Residential|住宅)|Residential|住宅IP)",
     "node_deny": r"(日本|JP\d|HK|香港|台湾|TW\d|SG\d|新加坡|Germany|DE\d|DIRECT|REJECT)",
     # 出口核验
     "trace_url": "https://claude.ai/cdn-cgi/trace",
@@ -243,7 +243,7 @@ def _write_geoip_cache(cache):
         pass
 
 
-def lookup_ip_geo(cfg, ip, secret=None, *, timeout=2.5):
+def lookup_ip_geo(cfg, ip, secret=None, *, timeout=2.5, persist=True):
     """Resolve real egress IP timezone via verified ipinfo.io proxy chain, with per-IP local cache."""
     if not isinstance(ip, str) or not ip.strip():
         return {}
@@ -270,12 +270,21 @@ def lookup_ip_geo(cfg, ip, secret=None, *, timeout=2.5):
         payload = json.loads(reply.read(8192).decode("utf-8", "replace"))
         if not isinstance(payload, dict):
             return {}
+        raw_resp_ip = payload.get("ip")
+        if not isinstance(raw_resp_ip, str) or not raw_resp_ip.strip():
+            return {}
+        try:
+            if ipaddress.ip_address(raw_resp_ip.strip()) != addr:
+                return {}
+        except ValueError:
+            return {}
         tz = payload.get("timezone", "")
         org = str(payload.get("org") or "").strip()[:120]
         if not is_valid_tz(tz):
             return {}
-        cache[ip_key] = {"tz": tz, "org": org, "ts": now}
-        _write_geoip_cache(cache)
+        if persist and os.environ.get("CLAUDE_GUARD_DRYRUN") != "1":
+            cache[ip_key] = {"tz": tz, "org": org, "ts": now}
+            _write_geoip_cache(cache)
         return {"tz": tz, "org": org, "cached": False}
     except Exception:
         return {}
@@ -521,16 +530,20 @@ def _read_config_file():
     return data
 
 
-def load_cfg():
+def _normalize_cfg(raw, *, tz_valid=None):
     cfg = dict(DEFAULTS)
-    try:
-        cfg.update(_read_config_file())
-        cfg["tz_valid"] = is_valid_tz(cfg.get("tz"))
-    except (OSError, ValueError):
-        cfg["tz_valid"] = False
+    cfg.update(raw)
+    cfg["tz_valid"] = is_valid_tz(cfg.get("tz")) if tz_valid is None else bool(tz_valid)
     cfg["tz"] = validate_tz(cfg.get("tz"))
     cfg["tz_mode"] = validate_tz_mode(cfg.get("tz_mode"))
     return cfg
+
+
+def load_cfg():
+    try:
+        return _normalize_cfg(_read_config_file())
+    except (OSError, ValueError):
+        return _normalize_cfg({}, tz_valid=False)
 
 
 def save_cfg(cfg, *, strict_tz=False):
@@ -551,7 +564,76 @@ def save_cfg(cfg, *, strict_tz=False):
     if os.path.dirname(os.path.abspath(CFG_PATH)) == os.path.abspath(CFG_DIR):
         _ensure_private_dir(CFG_DIR)
     project_permissions.revalidate_for_config(out, publish=lambda: write_json(CFG_PATH, out, mode=0o600))
-    return out
+    return _normalize_cfg(out, tz_valid=True)
+
+
+def _transition_path():
+    return os.path.join(GUARD_DIR, "transition.json")
+
+
+def active_transition():
+    """Return active transition operation name if a same-UID live process holds a short (<=12s) window."""
+    path = _transition_path()
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return ""
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or info.st_nlink != 1 or info.st_size > 1024):
+            return ""
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            data = json.loads(stream.read(1025).decode("utf-8"))
+    except (OSError, ValueError):
+        return ""
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if not isinstance(data, dict):
+        return ""
+    pid = data.get("pid")
+    until_ts = data.get("until_ts")
+    op = str(data.get("op") or "").strip()
+    start = str(data.get("start") or "")
+    now = time.time()
+    if (type(pid) is not int or pid <= 1 or data.get("uid") != os.getuid()
+            or type(until_ts) not in (int, float) or not 0 < until_ts - now <= 15.0
+            or not op or not pid_alive(pid)):
+        return ""
+    live_start = runtime_evidence.process_start(pid)
+    if start and live_start and live_start != start:
+        return ""
+    return op
+
+
+@contextmanager
+def _guard_transition(op, *, ttl=12.0):
+    """Mark a short planned port/bind transition so guard pauses stop_sessions while staying fail-closed."""
+    path = _transition_path()
+    pid = os.getpid()
+    payload = {
+        "pid": pid,
+        "uid": os.getuid(),
+        "start": runtime_evidence.process_start(pid),
+        "op": str(op),
+        "until_ts": time.time() + min(max(float(ttl), 1.0), 12.0),
+    }
+    try:
+        _ensure_private_dir(GUARD_DIR)
+        write_json(path, payload, mode=0o600)
+    except OSError:
+        pass
+    try:
+        yield
+    finally:
+        try:
+            cur = _json_object(path)
+            if cur.get("pid") == pid:
+                os.unlink(path)
+        except (OSError, ValueError):
+            pass
 
 
 def mask(ip):
@@ -610,8 +692,8 @@ def api_put(cfg, path, payload, timeout=4.0):
     return mihomo.request(cfg, "PUT", path, body=payload, timeout=timeout)
 
 
-def group_now(cfg):
-    d = api_get(cfg, "/proxies/" + quote(cfg["group"], safe=""))
+def group_now(cfg, secret=None):
+    d = mihomo.request(cfg, "GET", "/proxies/" + quote(cfg["group"], safe=""), timeout=4.0, secret=secret)
     return d.get("now") or ""
 
 
@@ -798,7 +880,8 @@ def _probe_route_with_retry(cfg, host, secret):
         return probe_route(cfg, host, secret)
 
 
-def verify(cfg, *, all_hosts=False, secret=None):
+def verify(cfg, *, all_hosts=False, secret=None, persist=True):
+    should_persist = bool(persist) and os.environ.get("CLAUDE_GUARD_DRYRUN") != "1"
     res = {"ok": False, "ts": int(time.time()), "group": cfg["group"],
            "node": "", "ip": "", "family": "", "loc": "", "colo": "",
            "ip_tz": "", "ip_org": "", "effective_tz": "", "reasons": [], "checks": []}
@@ -825,15 +908,16 @@ def verify(cfg, *, all_hosts=False, secret=None):
             if trace:
                 res.update(ip=trace["ip"], family=ip_family(trace["ip"]),
                            loc=trace.get("loc", ""), colo=trace.get("colo", ""))
-                try:
-                    exit_history.record_exit(STATE_DIR, trace["ip"], loc=trace.get("loc", ""), ts=res["ts"])
-                except OSError:
-                    pass
+                if should_persist:
+                    try:
+                        exit_history.record_exit(STATE_DIR, trace["ip"], loc=trace.get("loc", ""), ts=res["ts"])
+                    except OSError:
+                        pass
             res["checks"].append({"host": host, "ok": True,
                                   "detail": f"{cfg['group']} → {res['node']}"})
     res["ok"] = not res["reasons"]
     if res["ok"] and res.get("ip"):
-        geo = lookup_ip_geo(cfg, res["ip"], secret=secret)
+        geo = lookup_ip_geo(cfg, res["ip"], secret=secret, persist=should_persist)
         if geo.get("tz"):
             res["ip_tz"] = geo["tz"]
         if geo.get("org"):
@@ -997,31 +1081,52 @@ async def pipe(a_r, a_w, b_r, b_w):
 
 
 async def handle_socks5(cfg, reader, writer, client):
-    # 版本字节(0x05)已在协议探测时读掉，这里只剩 NMETHODS + METHODS
-    nmethods = (await reader.readexactly(1))[0]
-    await reader.readexactly(nmethods)
-    if forced_lock() or not STATE["ok"]:
-        writer.write(b"\x05\xff")
-        await writer.drain()
-        return
-    writer.write(b"\x05\x00")
-    await writer.drain()
-    head = await reader.readexactly(4)
-    if head[0] != 5 or head[1] != 1:
-        writer.write(b"\x05\x07\x00\x01" + b"\x00" * 6)
-        await writer.drain()
-        return
-    atyp = head[3]
-    if atyp == 1:
-        host = socket.inet_ntoa(await reader.readexactly(4))
-    elif atyp == 3:
-        n = (await reader.readexactly(1))[0]
-        host = (await reader.readexactly(n)).decode("utf-8")
-    elif atyp == 4:
-        host = socket.inet_ntop(socket.AF_INET6, await reader.readexactly(16))
-    else:
-        return
-    port = struct.unpack(">H", await reader.readexactly(2))[0]
+    # 版本字节(0x05)已在协议探测时读掉，这里只剩 NMETHODS + METHODS（总握手超时 15s）
+    STATE["tunnels"].add(writer)
+    try:
+        async def _read_handshake():
+            nmethods = (await reader.readexactly(1))[0]
+            if nmethods == 0:
+                return None
+            methods = await reader.readexactly(nmethods)
+            if 0 not in methods:
+                writer.write(b"\x05\xff")
+                await writer.drain()
+                return None
+            if forced_lock() or not STATE["ok"]:
+                writer.write(b"\x05\xff")
+                await writer.drain()
+                return None
+            writer.write(b"\x05\x00")
+            await writer.drain()
+            head = await reader.readexactly(4)
+            if head[0] != 5 or head[1] != 1 or head[2] != 0:
+                writer.write(b"\x05\x07\x00\x01" + b"\x00" * 6)
+                await writer.drain()
+                return None
+            atyp = head[3]
+            if atyp == 1:
+                host = socket.inet_ntoa(await reader.readexactly(4))
+            elif atyp == 3:
+                n = (await reader.readexactly(1))[0]
+                if n == 0:
+                    return None
+                host = (await reader.readexactly(n)).decode("utf-8")
+            elif atyp == 4:
+                host = socket.inet_ntop(socket.AF_INET6, await reader.readexactly(16))
+            else:
+                writer.write(b"\x05\x08\x00\x01" + b"\x00" * 6)
+                await writer.drain()
+                return None
+            port = struct.unpack(">H", await reader.readexactly(2))[0]
+            return host, port
+
+        target = await asyncio.wait_for(_read_handshake(), timeout=15)
+        if not target:
+            return
+        host, port = target
+    finally:
+        STATE["tunnels"].discard(writer)
     try:
         u_r, u_w = await upstream_dial(cfg, host, port, client)
     except Exception as e:
@@ -1046,15 +1151,36 @@ async def handle_socks5(cfg, reader, writer, client):
                 pass
 
 
+async def _send_http_error(writer, status_line, body=""):
+    payload = body.encode("utf-8")
+    writer.write(
+        f"HTTP/1.1 {status_line}\r\nContent-Type: text/plain; charset=utf-8\r\n"
+        f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode("latin-1")
+        + payload
+    )
+    await writer.drain()
+
+
 async def handle_http(cfg, reader, writer, first_byte, client):
-    buf = first_byte
-    while b"\r\n\r\n" not in buf:
-        chunk = await reader.read(4096)
-        if not chunk:
+    STATE["tunnels"].add(writer)
+    try:
+        async def _read_headers():
+            buf = first_byte
+            while b"\r\n\r\n" not in buf:
+                chunk = await reader.read(4096)
+                if not chunk:
+                    return None
+                buf += chunk
+                if len(buf) > 65536:
+                    return None
+            return buf
+
+        buf = await asyncio.wait_for(_read_headers(), timeout=15)
+        if not buf:
             return
-        buf += chunk
-        if len(buf) > 65536:
-            return
+    finally:
+        STATE["tunnels"].discard(writer)
+
     head, _, rest = buf.partition(b"\r\n\r\n")
     lines = head.decode("latin-1").split("\r\n")
     parts = lines[0].split()
@@ -1065,26 +1191,22 @@ async def handle_http(cfg, reader, writer, first_byte, client):
     lock_reason = forced_lock()
     if lock_reason or not STATE["ok"]:
         why = lock_reason or STATE["reason"]
-        body = f"Claude 专属通道：当前无住宅出口，已拒绝代理（{why}）\n"
-        payload = body.encode("utf-8")
-        writer.write(
-            b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\n"
-            + f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode()
-            + payload
-        )
-        await writer.drain()
+        await _send_http_error(writer, "403 Forbidden", f"Claude 专属通道：当前无住宅出口，已拒绝代理（{why}）\n")
         return
 
     if method.upper() == "CONNECT":
         host, _, port_s = target.rpartition(":")
         host = host.strip("[]")
-        port = int(port_s or 443)
+        try:
+            port = int(port_s or 443)
+        except ValueError:
+            await _send_http_error(writer, "400 Bad Request")
+            return
         try:
             u_r, u_w = await upstream_dial(cfg, host, port, client)
         except Exception as e:
             log(f"CONNECT 请求失败：{type(e).__name__}")
-            writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-            await writer.drain()
+            await _send_http_error(writer, "502 Bad Gateway")
             return
         # Register tunnel synchronously BEFORE any yield/drain so lockouts kill it immediately.
         STATE["tunnels"].update((writer, u_w))
@@ -1106,38 +1228,108 @@ async def handle_http(cfg, reader, writer, first_byte, client):
                     pass
         return
 
-    # 普通 HTTP 代理请求：绝对 URI -> origin form
+    # 普通 HTTP 代理请求：仅允许 http:// 绝对 URI，禁止跨站连接复用与流水线
     sp = urlsplit(target)
-    if not sp.hostname:
-        writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
-        await writer.drain()
+    if sp.scheme.lower() != "http" or not sp.hostname:
+        await _send_http_error(writer, "400 Bad Request", "仅支持 http:// 请求，HTTPS 请使用 CONNECT\n")
         return
-    port = sp.port or (443 if sp.scheme == "https" else 80)
+    try:
+        port = sp.port or 80
+    except ValueError:
+        await _send_http_error(writer, "400 Bad Request")
+        return
     path = sp.path or "/"
     if sp.query:
         path += "?" + sp.query
-    newline = f"{method} {path} {parts[2] if len(parts) > 2 else 'HTTP/1.1'}"
-    keep = []
+    version = parts[2] if len(parts) > 2 and parts[2].startswith("HTTP/") else "HTTP/1.1"
+    newline = f"{method} {path} {version}"
+
+    hop_by_hop = {"proxy-connection", "proxy-authorization", "connection", "keep-alive",
+                  "upgrade", "te", "trailer", "host"}
+    parsed_headers = []
+    content_length = None
     for ln in lines[1:]:
-        if ln.lower().startswith(("proxy-connection:", "proxy-authorization:")):
+        if not ln:
             continue
-        keep.append(ln)
+        if ":" not in ln:
+            await _send_http_error(writer, "400 Bad Request")
+            return
+        hname, _, hval = ln.partition(":")
+        key = hname.strip().lower()
+        val = hval.strip()
+        if key == "transfer-encoding":
+            await _send_http_error(writer, "400 Bad Request", "不支持 Transfer-Encoding 请求复用\n")
+            return
+        if key == "content-length":
+            if not val.isdigit():
+                await _send_http_error(writer, "400 Bad Request")
+                return
+            cl = int(val)
+            if content_length is not None and content_length != cl:
+                await _send_http_error(writer, "400 Bad Request")
+                return
+            content_length = cl
+        if key == "connection":
+            for tok in val.split(","):
+                tok = tok.strip().lower()
+                if tok:
+                    hop_by_hop.add(tok)
+        parsed_headers.append((key, f"{hname.strip()}: {val}"))
+
+    body_len = content_length or 0
+    if len(rest) > body_len:
+        await _send_http_error(writer, "400 Bad Request", "不支持多请求流水线复用\n")
+        return
+
+    host_hdr = f"[{sp.hostname}]" if ":" in sp.hostname else sp.hostname
+    if port != 80:
+        host_hdr = f"{host_hdr}:{port}"
+    keep = [f"Host: {host_hdr}", "Connection: close"]
+    for key, rendered in parsed_headers:
+        if key in hop_by_hop:
+            continue
+        keep.append(rendered)
     req = newline + "\r\n" + "\r\n".join(keep) + "\r\n\r\n"
     try:
-        u_r, u_w = await upstream_dial(cfg, sp.hostname, port)
+        u_r, u_w = await upstream_dial(cfg, sp.hostname, port, client)
     except Exception as e:
         log(f"HTTP 请求失败：{type(e).__name__}")
-        writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-        await writer.drain()
+        await _send_http_error(writer, "502 Bad Gateway")
         return
     # Register tunnel synchronously BEFORE any yield/drain so lockouts kill it immediately.
     STATE["tunnels"].update((writer, u_w))
     try:
         if not STATE["ok"] or forced_lock():
             return
-        u_w.write(req.encode("latin-1") + rest)
+        u_w.write(req.encode("latin-1"))
+        sent = 0
+        if rest:
+            chunk = rest[:body_len]
+            u_w.write(chunk)
+            sent += len(chunk)
         await u_w.drain()
-        await pipe(reader, writer, u_r, u_w)
+        while sent < body_len:
+            data = await asyncio.wait_for(reader.read(min(65536, body_len - sent)), timeout=15)
+            if not data:
+                break
+            u_w.write(data)
+            await u_w.drain()
+            sent += len(data)
+        try:
+            u_w.write_eof()
+        except Exception:
+            pass
+        # Single-response relay only; never pipe subsequent client requests over the same upstream socket.
+        while True:
+            data = await u_r.read(65536)
+            if not data:
+                break
+            if not STATE["ok"] or forced_lock():
+                break
+            writer.write(data)
+            await writer.drain()
+    except Exception:
+        pass
     finally:
         for w in (writer, u_w):
             STATE["tunnels"].discard(w)
@@ -1228,29 +1420,48 @@ def try_follow_group_switch(cfg, now_node, *, secret=None):
     if res.get("ok") is not True or res.get("post_reset_ip_collision"):
         return None
     try:
-        if group_now(candidate, secret) != now_node:
-            return None
-    except Exception:
-        return None
-    try:
         _ensure_private_dir(STATE_DIR)
         with _open_private_append(os.path.join(STATE_DIR, ".settings.lock")) as settings_lock:
             fcntl.flock(settings_lock, fcntl.LOCK_EX)
             current = {**DEFAULTS, **_read_config_file()}
-            if current.get("follow_group_switch", True) is not True:
+            if (current.get("follow_group_switch", True) is not True
+                    or current.get("bound_node") != cfg.get("bound_node")
+                    or current.get("group") != cfg.get("group")):
+                return None
+            if group_now(current, secret) != now_node:
                 return None
             current["bound_node"] = now_node
             if not current.get("pin_bound_ip"):
                 current.pop("bound_ip", None)
             saved = save_cfg(current, strict_tz=True)
-        save_state(res)
+            save_state(res)
         _sync_guard_after_config_change(saved, guard_running=bool(_launchd_pid(GUARD_LABEL)), state=res)
         log(f"已自动跟随策略组切换至美国家宽节点：{now_node}（{mask(res.get('ip', ''))} "
             f"{res.get('loc', '')}/{res.get('colo', '')}，时区 {res.get('effective_tz', '')}）")
         return saved, res
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, mihomo.ControllerError) as exc:
         log(f"WARN: 自动跟随切换保存失败：{exc}")
         return None
+
+
+def _run_guard_sync_for_bridge(cfg, res, sync_key):
+    try:
+        synced = _sync_guard_after_config_change(cfg, guard_running=bool(_launchd_pid(GUARD_LABEL)), state=res)
+        if not synced.get("failed"):
+            STATE["_last_synced_key"] = sync_key
+    except Exception as exc:
+        log(f"WARN: sync guard after verify failed: {exc}")
+
+
+async def _async_bridge_guard_sync(cfg, res, sync_key):
+    lock = STATE.get("_sync_lock")
+    if lock is None:
+        lock = asyncio.Lock()
+        STATE["_sync_lock"] = lock
+    async with lock:
+        if STATE.get("_last_synced_key") == sync_key:
+            return
+        await asyncio.to_thread(_run_guard_sync_for_bridge, cfg, res, sync_key)
 
 
 def apply_bridge_verification(res):
@@ -1295,11 +1506,12 @@ def apply_bridge_verification(res):
         eff_tz = to_save.get("effective_tz") or effective_tz(STATE["cfg"], state=to_save)
         sync_key = (to_save.get("node", ""), eff_tz)
         if sync_key != STATE.get("_last_synced_key"):
-            STATE["_last_synced_key"] = sync_key
             try:
-                _sync_guard_after_config_change(STATE["cfg"], guard_running=bool(_launchd_pid(GUARD_LABEL)), state=to_save)
-            except Exception as exc:
-                log(f"WARN: sync guard after verify failed: {exc}")
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                _run_guard_sync_for_bridge(STATE["cfg"], to_save, sync_key)
+            else:
+                loop.create_task(_async_bridge_guard_sync(dict(STATE["cfg"]), dict(to_save), sync_key))
     if was != ok:
         msg = f"{res.get('node', '')} / {mask(res.get('ip', ''))} ({res.get('loc', '')})" if ok else STATE["reason"]
         log(f"通道{'解锁' if ok else '锁死'}：{msg}")
@@ -1325,6 +1537,12 @@ async def verify_loop(cfg):
                 await asyncio.to_thread(check_mihomo_mode, cfg)
                 now_node = await asyncio.to_thread(group_now, cfg)
                 if not cfg.get("bound_node") or now_node != cfg["bound_node"]:
+                    # Immediately fail-closed and tear down existing tunnels BEFORE probing any candidate node.
+                    STATE["ok"] = False
+                    STATE["reason"] = "检测到节点切换，正在核验新节点"
+                    _close_all_tunnels()
+                    if STATE.get("client_evidence"):
+                        STATE["client_evidence"].invalidate()
                     followed = None
                     if cfg.get("bound_node") and now_node and cfg.get("follow_group_switch", True) is True:
                         followed = await asyncio.to_thread(try_follow_group_switch, cfg, now_node)
@@ -1552,8 +1770,8 @@ def cmd_status(cfg, as_json=False):
     except Exception:
         cur_node = ""
     if not st or not cur_node or cur_node != cfg.get("bound_node") or st.get("node") != cur_node:
-        st = verify(cfg)
-        save_state(st)
+        # Pure read-only status check: never overwrite state.json's preserved last_colo/last_ip_tz.
+        st = verify(cfg, persist=False)
 
     lock_reason = forced_lock()
     locked = bool(lock_reason)
@@ -2133,11 +2351,15 @@ import ctypes, errno, os, socket, subprocess, sys
 upstream_port = int(sys.argv[1])
 home = os.path.expanduser("~")
 
-# 1. Verify hardware UUID and TCP/UDP PCB port table sysctl reads are blocked.
+# 1. Verify hardware UUID, gethostuuid syscall (142), and TCP/UDP PCB port table sysctl reads are blocked.
 libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
 sz = ctypes.c_size_t(64)
 buf = ctypes.create_string_buffer(64)
 assert libc.sysctlbyname(b"kern.uuid", buf, ctypes.byref(sz), None, 0) != 0, "kern.uuid exposed"
+uuid_buf = ctypes.create_string_buffer(16)
+uuid_ts = (ctypes.c_long * 2)(0, 0)
+ctypes.set_errno(0)
+assert libc.gethostuuid(uuid_buf, ctypes.byref(uuid_ts)) == -1 and ctypes.get_errno() == errno.EPERM, "gethostuuid exposed"
 for pcb_mib in (b"net.inet.tcp.pcblist_n", b"net.inet.tcp.pcblist64"):
     pcb_sz = ctypes.c_size_t(0)
     ctypes.set_errno(0)
@@ -2219,8 +2441,69 @@ def is_recommended_node(cfg, name):
     return bool(re.search(cfg["node_allow"], name, re.IGNORECASE) and not re.search(cfg["node_deny"], name, re.IGNORECASE))
 
 
+_NATIVE_PROBE_SYMBOLS = (
+    b"readMacPlatformUuid",
+    b"listTcpListeners",
+    b"currentInputAgeMs",
+    b"hardwareKeyGetOrCreate",
+)
+_ASAR_MAX_HEADER = 16 * 1024 * 1024
+
+
+def _read_asar_tree(asar_path):
+    """Parse Electron ASAR 16-byte pickle header strictly; raise ValueError if corrupt/truncated/oversized."""
+    with open(asar_path, "rb") as stream:
+        lead = stream.read(16)
+        if len(lead) != 16:
+            raise ValueError("ASAR 头不完整")
+        p_size, h_pickle_sz, h_str_pickle_sz, h_str_sz = struct.unpack("<IIII", lead)
+        if p_size != 4 or h_str_sz <= 0 or h_str_sz > _ASAR_MAX_HEADER or h_pickle_sz < h_str_sz:
+            raise ValueError("ASAR 头长度异常或超过 16MB 上限")
+        raw = stream.read(h_str_sz)
+        if len(raw) != h_str_sz:
+            raise ValueError("ASAR 头被截断")
+    tree = json.loads(raw.decode("utf-8"))
+    if not isinstance(tree, dict) or not isinstance(tree.get("files"), dict):
+        raise ValueError("ASAR 文件索引结构无效")
+    return tree
+
+
+def _asar_contains_file(tree, target_name):
+    stack = [tree.get("files") or {}]
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, dict):
+            continue
+        for name, entry in node.items():
+            if name == target_name:
+                return True
+            if isinstance(entry, dict) and isinstance(entry.get("files"), dict):
+                stack.append(entry["files"])
+    return False
+
+
+def _scan_probe_symbols(app_path):
+    found = set()
+    candidates = [
+        os.path.join(app_path, "Contents/Resources/app.asar.unpacked/node_modules/@ant/claude-native/claude-native-binding.node"),
+        os.path.join(app_path, "Contents/Resources/ion-dist.asar"),
+    ]
+    for path in candidates:
+        if not os.path.isfile(path) or os.path.islink(path):
+            continue
+        try:
+            with open(path, "rb") as stream:
+                blob = stream.read(24 * 1024 * 1024)
+            for sym in _NATIVE_PROBE_SYMBOLS:
+                if sym in blob:
+                    found.add(sym.decode("ascii"))
+        except OSError:
+            continue
+    return sorted(found)
+
+
 def desktop_client_check(app_path="/Applications/Claude.app"):
-    """Read-only inspection of installed Claude.app version and ASAR header for umber-finch.bin."""
+    """Read-only inspection of installed Claude.app version, ASAR header (umber-finch.bin), and native probe symbols."""
     key, title = "desktop_client", "Claude 桌面端组件巡检"
     if not os.path.isdir(app_path):
         return {"key": key, "title": title, "state": "na",
@@ -2230,12 +2513,13 @@ def desktop_client_check(app_path="/Applications/Claude.app"):
     try:
         with open(plist_path, "rb") as stream:
             info = plistlib.load(stream)
-        short_ver = str(info.get("CFBundleShortVersionString") or "").strip()
-        build_ver = str(info.get("CFBundleVersion") or "").strip()
-        if short_ver and build_ver and build_ver != short_ver:
-            ver = f"{short_ver} ({build_ver})"
-        elif short_ver or build_ver:
-            ver = short_ver or build_ver
+        if isinstance(info, dict):
+            short_ver = str(info.get("CFBundleShortVersionString") or "").strip()
+            build_ver = str(info.get("CFBundleVersion") or "").strip()
+            if short_ver and build_ver and build_ver != short_ver:
+                ver = f"{short_ver} ({build_ver})"
+            elif short_ver or build_ver:
+                ver = short_ver or build_ver
     except (OSError, ValueError, plistlib.InvalidFileException):
         pass
     asar_path = os.path.join(app_path, "Contents/Resources/app.asar")
@@ -2243,22 +2527,18 @@ def desktop_client_check(app_path="/Applications/Claude.app"):
         return {"key": key, "title": title, "state": "na",
                 "detail": f"Claude.app v{ver} 未包含 app.asar，跳过载荷索引检查"}
     try:
-        with open(asar_path, "rb") as stream:
-            lead = stream.read(16)
-            if len(lead) == 16:
-                _, header_pickle_sz, _, header_str_sz = struct.unpack("<IIII", lead)
-                header_len = min(max(header_pickle_sz, header_str_sz, 0), 8 * 1024 * 1024)
-                header_bytes = stream.read(header_len if header_len > 0 else 4 * 1024 * 1024)
-            else:
-                header_bytes = lead
-    except OSError as exc:
+        tree = _read_asar_tree(asar_path)
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
         return {"key": key, "title": title, "state": "warn",
-                "detail": f"Claude.app v{ver} 的 app.asar 无法读取（{exc}）"}
-    if b"umber-finch.bin" in header_bytes:
+                "detail": f"Claude.app v{ver} 的 app.asar 头解析异常（{exc}），无法确认载荷状态"}
+    has_umber = _asar_contains_file(tree, "umber-finch.bin")
+    probe_syms = _scan_probe_symbols(app_path)
+    sym_note = f"；检出原生探针符号：{', '.join(probe_syms)}（XNU 沙盒已隔离 UUID / pcblist* / HIDIdleTime）" if probe_syms else ""
+    if has_umber:
         return {"key": key, "title": title, "state": "warn",
-                "detail": f"检测到 Claude.app v{ver} 含 umber-finch.bin 设备检查载荷，建议升级至 20.3155.2+；当前已由 XNU 沙盒隔离端口表、时区与 Locale"}
+                "detail": f"检测到 Claude.app v{ver} 含 umber-finch.bin 设备检查载荷，建议升级至 20.3155.2+；当前已由 XNU 沙盒隔离端口表、时区与 Locale{sym_note}"}
     return {"key": key, "title": title, "state": "ok",
-            "detail": f"Claude.app v{ver} 未检出 umber-finch.bin 载荷"}
+            "detail": f"Claude.app v{ver} 未检出 umber-finch.bin 载荷{sym_note}"}
 
 
 def local_access_check(cfg, state=None):
@@ -2522,8 +2802,10 @@ def cmd_switch(cfg, node):
     save_state(res)
     if res.get("ok"):
         _sync_guard_after_config_change(cfg, guard_running=bool(_launchd_pid(GUARD_LABEL)), state=res)
-    print(f"已切换 {cfg['group']} → {node}")
-    return 0
+        print(f"已切换 {cfg['group']} → {node}")
+        return 0
+    print(f"已切换 {cfg['group']} → {node}，但未通过核验且未自动绑定（通道保持锁定）", file=sys.stderr)
+    return 1
 
 
 def _bridge_checks_each_connection(cfg):
@@ -2563,12 +2845,17 @@ def _bind_node(cfg, node, do_switch, claude_only):
                 reply["bridge_update_required"] = not _bridge_checks_each_connection(cfg)
         if not res["ok"] and not (claude_only and stripe_only_failed):
             raise ValueError("；".join(res["reasons"]) or "节点核验未通过。")
-        if load_cfg() != cfg or group_now(cfg) != node:
-            raise ValueError("核验期间配置或当前节点已变更，请刷新后重试。")
-        if claude_only and not _bridge_checks_each_connection(cfg):
-            reply["bridge_update_required"] = True
-            raise ValueError("核验期间运行的通道已变更，请更新通道后重试。")
-        save_cfg(changed)
+        with _open_private_append(os.path.join(STATE_DIR, ".settings.lock")) as settings_lock:
+            fcntl.flock(settings_lock, fcntl.LOCK_EX)
+            if load_cfg() != cfg or group_now(cfg) != node:
+                raise ValueError("核验期间配置或当前节点已变更，请刷新后重试。")
+            if claude_only and not _bridge_checks_each_connection(cfg):
+                reply["bridge_update_required"] = True
+                raise ValueError("核验期间运行的通道已变更，请更新通道后重试。")
+            merged = {**DEFAULTS, **_read_config_file(), "bound_node": node}
+            if cfg.get("bound_node") != node:
+                merged.pop("bound_ip", None)
+            changed = save_cfg(merged)
     except (ValueError, OSError, mihomo.ControllerError) as exc:
         reply["error"] = str(exc)
         if switch_attempted:
@@ -2604,7 +2891,11 @@ def cmd_bind(cfg, node, do_switch=False, *, claude_only=False, as_json=False):
             fcntl.flock(lock, fcntl.LOCK_EX)
             if load_cfg() != cfg:
                 raise ValueError("绑定配置已变更，请刷新后重试。")
-            reply = _bind_node(cfg, node, do_switch, claude_only)
+            if do_switch:
+                with _guard_transition("bind"):
+                    reply = _bind_node(cfg, node, do_switch, claude_only)
+            else:
+                reply = _bind_node(cfg, node, do_switch, claude_only)
     except (ValueError, OSError, mihomo.ControllerError) as exc:
         reply = {"ok": False, "error": str(exc)}
     if as_json:
@@ -2668,54 +2959,318 @@ def _guard_records(name):
         yield path, _json_object(path)
 
 
-def apply_guard_settings(path, updates, *, env=False):
-    """Record previous values before changing only the fields managed by the guard."""
+def _strip_jsonc(text):
+    """Strip // and /* */ comments and trailing commas outside string literals."""
+    out = []
+    i, n = 0, len(text)
+    in_str = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+        elif ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+            end = text.find("*/", i + 2)
+            if end < 0:
+                raise ValueError("未闭合的块注释")
+            out.append("\n" * text[i:end + 2].count("\n"))
+            i = end + 2
+        else:
+            out.append(ch)
+            i += 1
+    no_comments = "".join(out)
+    # Remove trailing commas before } or ] outside strings.
+    cleaned = []
+    i, n = 0, len(no_comments)
+    in_str = False
+    while i < n:
+        ch = no_comments[i]
+        if in_str:
+            cleaned.append(ch)
+            if ch == "\\" and i + 1 < n:
+                cleaned.append(no_comments[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+        elif ch == '"':
+            in_str = True
+            cleaned.append(ch)
+            i += 1
+        elif ch == ",":
+            j = i + 1
+            while j < n and no_comments[j] in " \t\r\n":
+                j += 1
+            if j < n and no_comments[j] in "}]":
+                i += 1
+                continue
+            cleaned.append(ch)
+            i += 1
+        else:
+            cleaned.append(ch)
+            i += 1
+    return "".join(cleaned)
+
+
+def _jsonc_object(path):
+    if os.path.islink(path):
+        raise ValueError(f"不修改符号链接配置：{path}")
+    try:
+        with open(path, encoding="utf-8") as stream:
+            raw = stream.read()
+    except FileNotFoundError:
+        return {}, ""
+    if not raw.strip():
+        return {}, raw
+    try:
+        obj = json.loads(raw)
+    except ValueError:
+        obj = json.loads(_strip_jsonc(raw))
+    if not isinstance(obj, dict):
+        raise ValueError(f"无效的 JSON 对象：{path}")
+    return obj, raw
+
+
+def _skip_ws_comments(text, i):
+    n = len(text)
+    while i < n:
+        if text[i] in " \t\r\n":
+            i += 1
+        elif text[i:i + 2] == "//":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+        elif text[i:i + 2] == "/*":
+            end = text.find("*/", i + 2)
+            if end < 0:
+                raise ValueError("未闭合的块注释")
+            i = end + 2
+        else:
+            break
+    return i
+
+
+def _scan_json_string(text, i):
+    n = len(text)
+    j = i + 1
+    while j < n:
+        if text[j] == "\\":
+            j += 2
+        elif text[j] == '"':
+            return j + 1
+        else:
+            j += 1
+    raise ValueError("未闭合的字符串")
+
+
+def _scan_json_value(text, i):
+    i = _skip_ws_comments(text, i)
+    n = len(text)
+    if i >= n:
+        raise ValueError("缺少 JSON 值")
+    ch = text[i]
+    if ch == '"':
+        return _scan_json_string(text, i)
+    if ch in "{[":
+        depth = 0
+        j = i
+        while j < n:
+            c = text[j]
+            if c == '"':
+                j = _scan_json_string(text, j)
+                continue
+            if text[j:j + 2] in ("//", "/*"):
+                j = _skip_ws_comments(text, j)
+                continue
+            if c in "{[":
+                depth += 1
+            elif c in "}]":
+                depth -= 1
+                if depth == 0:
+                    return j + 1
+            j += 1
+        raise ValueError("未闭合的复合结构")
+    j = i
+    while j < n and text[j] not in ",}] \t\r\n/":
+        j += 1
+    return j
+
+
+def _update_jsonc_top_level(raw, updates, deletions=()):
+    """Edit top-level keys in a JSONC object while preserving comments and formatting."""
+    text = raw if raw.strip() else "{}\n"
+
+    def find_props(src):
+        i = _skip_ws_comments(src, 0)
+        if i >= len(src) or src[i] != "{":
+            raise ValueError("不是 JSON 对象")
+        open_brace = i
+        i = _skip_ws_comments(src, i + 1)
+        props = []
+        while i < len(src) and src[i] != "}":
+            if src[i] != '"':
+                raise ValueError("JSON 键格式无效")
+            k_start = i
+            k_end = _scan_json_string(src, i)
+            k_name = json.loads(src[k_start:k_end])
+            colon = _skip_ws_comments(src, k_end)
+            if colon >= len(src) or src[colon] != ":":
+                raise ValueError("缺少冒号")
+            v_start = _skip_ws_comments(src, colon + 1)
+            v_end = _scan_json_value(src, v_start)
+            after_v = _skip_ws_comments(src, v_end)
+            comma = after_v if after_v < len(src) and src[after_v] == "," else None
+            props.append((k_name, k_start, v_start, v_end, comma))
+            if comma is not None:
+                i = _skip_ws_comments(src, comma + 1)
+            else:
+                i = after_v
+        if i >= len(src) or src[i] != "}":
+            raise ValueError("缺少闭合花括号")
+        return open_brace, i, props
+
+    for key in deletions:
+        _, _, props = find_props(text)
+        match = next((p for p in props if p[0] == key), None)
+        if match is None:
+            continue
+        idx = props.index(match)
+        _, k_start, _, v_end, comma = match
+        if comma is not None:
+            # Remove key: value, (and trailing spaces on same line)
+            end = comma + 1
+            while end < len(text) and text[end] in " \t":
+                end += 1
+            if end < len(text) and text[end] == "\n":
+                end += 1
+            line_start = text.rfind("\n", 0, k_start) + 1
+            start = line_start if text[line_start:k_start].strip() == "" else k_start
+            text = text[:start] + text[end:]
+        elif idx > 0 and props[idx - 1][4] is not None:
+            prev_comma = props[idx - 1][4]
+            end = v_end
+            while end < len(text) and text[end] in " \t":
+                end += 1
+            if end < len(text) and text[end] == "\n":
+                end += 1
+            text = text[:prev_comma] + text[prev_comma + 1:k_start] + text[end:]
+        else:
+            text = text[:k_start] + text[v_end:]
+
+    for key, value in updates.items():
+        rendered = json.dumps(value, ensure_ascii=False)
+        open_brace, close_brace, props = find_props(text)
+        match = next((p for p in props if p[0] == key), None)
+        if match is not None:
+            _, _, v_start, v_end, _ = match
+            text = text[:v_start] + rendered + text[v_end:]
+        else:
+            entry = f'  {json.dumps(key, ensure_ascii=False)}: {rendered}'
+            if not props:
+                text = text[:open_brace + 1] + "\n" + entry + "\n" + text[close_brace:]
+            else:
+                _, _, _, last_v_end, last_comma = props[-1]
+                insert_at = (last_comma + 1) if last_comma is not None else last_v_end
+                prefix = "" if last_comma is not None else ","
+                text = text[:insert_at] + prefix + "\n" + entry + text[insert_at:]
+
+    # Validate result parses cleanly as JSONC object before returning.
+    parsed = json.loads(_strip_jsonc(text))
+    if not isinstance(parsed, dict):
+        raise ValueError("JSONC 更新结果无效")
+    return text
+
+
+def apply_guard_settings(path, updates, *, env=False, jsonc=False, require_guard_active=False):
+    """Write target settings first, then commit journal preserving the first original value."""
     with _guard_records("settings.json") as (journal, records):
-        obj = _json_object(path)
-        fields = obj.setdefault("env", {}) if env else obj
+        if require_guard_active and records.get("_guard_active") is False:
+            return False
+        if jsonc and not env:
+            obj, raw = _jsonc_object(path)
+            fields = obj
+        else:
+            obj = _json_object(path)
+            raw = ""
+            fields = obj.setdefault("env", {}) if env else obj
         if not isinstance(fields, dict):
             raise ValueError(f"env 必须是 JSON 对象：{path}")
         new = path not in records
-        saved = records.setdefault(path, {})
+        saved = dict(records.get(path) or {})
+        to_apply = {}
         changed = False
         for key, value in updates.items():
             if fields.get(key) == value:
                 continue
-            if key not in saved or fields.get(key) != saved[key]["applied"]:
+            if key not in saved or fields.get(key) != saved[key].get("applied"):
                 saved[key] = {"original": fields[key]} if key in fields else {}
             saved[key]["applied"] = value
             fields[key] = value
+            to_apply[key] = value
             changed = True
-        if changed or new:
-            write_json(journal, records)
         if changed:
-            write_json(path, obj)
+            if jsonc and not env:
+                updated_text = _update_jsonc_top_level(raw, to_apply)
+                _write_private_text(path, updated_text, mode=0o600)
+            else:
+                write_json(path, obj)
+        if changed or new:
+            records[path] = saved
+            write_json(journal, records)
         return changed
 
 
-def _restore_guard_settings(path, *, env=False, legacy=None):
+def _restore_guard_settings(path, *, env=False, legacy=None, jsonc=False):
     if not os.path.isfile(path):
         return 0
     with _guard_records("settings.json") as (journal, records):
-        obj = _json_object(path)
-        fields = obj.get("env", {}) if env else obj
+        if jsonc and not env:
+            obj, raw = _jsonc_object(path)
+            fields = obj
+        else:
+            obj = _json_object(path)
+            raw = ""
+            fields = obj.get("env", {}) if env else obj
         if not isinstance(fields, dict):
             return 0
         saved = records.get(path)
         if saved is None:
             saved = {k: {"applied": v} for k, v in (legacy or {}).items()}
         changed = 0
+        restore_updates = {}
+        restore_deletes = []
         for key, item in saved.items():
-            if key in fields and fields[key] == item["applied"]:
+            if key in fields and fields[key] == item.get("applied"):
                 if "original" in item:
                     fields[key] = item["original"]
+                    restore_updates[key] = item["original"]
                 else:
                     del fields[key]
+                    restore_deletes.append(key)
                 changed += 1
         if changed:
-            if env and not fields:
-                obj.pop("env", None)
-            write_json(path, obj)
+            if jsonc and not env:
+                updated_text = _update_jsonc_top_level(raw, restore_updates, deletions=restore_deletes)
+                _write_private_text(path, updated_text, mode=0o600)
+            else:
+                if env and not fields:
+                    obj.pop("env", None)
+                write_json(path, obj)
         if records.get(path) or changed:
             records[path] = {}
             write_json(journal, records)
@@ -2753,15 +3308,15 @@ def _restore_ide_wrappers():
             continue
         key = "claudeCode.claudeProcessWrapper"
         try:
-            value = _json_object(path).get(key)
+            obj, _ = _jsonc_object(path)
+            value = obj.get(key)
         except ValueError:
-            # Editors also support JSONC. We only ever enrolled valid JSON files.
             with _guard_records("settings.json") as (_, records):
                 if records.get(path):
                     raise
             continue
         legacy = {key: value} if _is_wrapper_target(value) else {}
-        if _restore_guard_settings(path, legacy=legacy):
+        if _restore_guard_settings(path, legacy=legacy, jsonc=True):
             restored.append(path)
     return restored
 
@@ -2846,6 +3401,10 @@ def cmd_guard(cfg, action, daemon_dir=None):
         _bootout(GUARD_LABEL)
         if os.path.exists(GUARD_PLIST):
             os.remove(GUARD_PLIST)
+        with _guard_records("settings.json") as (journal, records):
+            records["_guard_active"] = False
+            records["_guard_gen"] = int(records.get("_guard_gen") or 0) + 1
+            write_json(journal, records)
         errors = []
         for restore in (lambda: _restore_settings_env(cfg), _restore_ide_wrappers, _restore_cli_wrappers):
             try:
@@ -2904,6 +3463,10 @@ def cmd_guard(cfg, action, daemon_dir=None):
     if upgrading_legacy:
         _restore_settings_env(cfg)
         _restore_ide_wrappers()
+    with _guard_records("settings.json") as (journal, records):
+        records["_guard_active"] = True
+        records["_guard_gen"] = int(records.get("_guard_gen") or 0) + 1
+        write_json(journal, records)
     _write_private_text(LOCK_FLAG, "守护正在启动，等待出口核验")
     r = subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", GUARD_PLIST],
                        capture_output=True, text=True)
@@ -3367,6 +3930,8 @@ def cmd_repair(cfg):
     subprocess.run(["/usr/bin/pkill", "-u", str(uid), "-f", "claude-ip-guard/claude_ip_guard.py"],
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     done.append("已停止旧版守护进程")
+    if _launchd_pid(GUARD_LABEL):
+        done.append("⚠️ 当前防漏守护（app.alma.claude-channel-guard）仍在运行，如需彻底解除托管请先执行 channel.py guard off")
 
     # 2) 恢复所有位置的 claude 命令（支持 Homebrew / Intel / ~/.local/bin / native installer）
     restored_links = _restore_cli_wrappers()
@@ -3673,15 +4238,16 @@ def _sync_guard_after_config_change(cfg, *, guard_running=False, state=None):
             pass
     settings_path = os.path.join(HOME, ".claude/settings.json")
     managed_settings = False
-    if guard_running:
-        managed_settings = True
-    else:
-        journal = os.path.join(GUARD_DIR, "originals/settings.json")
-        if os.path.isfile(journal):
-            try:
-                managed_settings = bool(_json_object(journal).get(settings_path))
-            except ValueError:
+    try:
+        with _guard_records("settings.json") as (_, records):
+            if records.get("_guard_active") is False:
                 managed_settings = False
+            elif guard_running:
+                managed_settings = True
+            else:
+                managed_settings = bool(records.get(settings_path))
+    except (OSError, ValueError):
+        managed_settings = guard_running
     if managed_settings:
         try:
             _, _, http_url, socks_url = _proxy_env_urls(cfg)
@@ -3694,10 +4260,10 @@ def _sync_guard_after_config_change(cfg, *, guard_running=False, state=None):
                        DO_NOT_TRACK="1", CLAUDE_CODE_ATTRIBUTION_HEADER="0",
                        CLAUDE_CODE_DISABLE_TERMINAL_TITLE="1",
                        TZ=eff_tz, LANG=lang, LC_ALL=lang)
-            apply_guard_settings(settings_path, env, env=True)
+            apply_guard_settings(settings_path, env, env=True, require_guard_active=True)
             synced["settings"] = True
         except (OSError, ValueError):
-            pass
+            synced["failed"] = True
     return synced
 
 
@@ -3740,28 +4306,34 @@ def cmd_port(cfg, *, randomize=False, set_port=None, as_json=False):
             new_port = set_port
 
         guard_running = bool(_launchd_pid(GUARD_LABEL))
-        _ensure_private_dir(STATE_DIR)
-        with _open_private_append(os.path.join(STATE_DIR, ".settings.lock")) as settings_lock:
-            fcntl.flock(settings_lock, fcntl.LOCK_EX)
-            current = {**DEFAULTS, **_read_config_file()}
-            current["listen_port"] = new_port
-            saved = save_cfg(current, strict_tz=True)
-
         restarted = False
-        if was_running and new_port != old_port:
-            with redirect_stdout(io.StringIO()) as output:
-                if was_via_launchd:
-                    rc = cmd_autostart(saved, True)
-                else:
-                    rc = cmd_down(cfg)
-                    if rc == 0:
-                        rc = cmd_up(saved, force=True)
-            if rc != 0:
-                detail = output.getvalue().strip()
-                raise ValueError("端口已保存，但重启通道失败" + (f"：{detail}" if detail else ""))
-            restarted = True
+        with _guard_transition("port"):
+            _ensure_private_dir(STATE_DIR)
+            with _open_private_append(os.path.join(STATE_DIR, ".settings.lock")) as settings_lock:
+                fcntl.flock(settings_lock, fcntl.LOCK_EX)
+                current = {**DEFAULTS, **_read_config_file()}
+                current["listen_port"] = new_port
+                saved = save_cfg(current, strict_tz=True)
 
-        synced = _sync_guard_after_config_change(saved, guard_running=guard_running)
+            if was_running and new_port != old_port:
+                with redirect_stdout(io.StringIO()) as output:
+                    if was_via_launchd:
+                        rc = cmd_autostart(saved, True)
+                    else:
+                        rc = cmd_down(cfg)
+                        if rc == 0:
+                            rc = cmd_up(saved, force=True)
+                if rc != 0:
+                    # Rollback config.json to previous port on bridge restart failure.
+                    with _open_private_append(os.path.join(STATE_DIR, ".settings.lock")) as settings_lock:
+                        fcntl.flock(settings_lock, fcntl.LOCK_EX)
+                        rollback_cfg = {**DEFAULTS, **_read_config_file(), "listen_port": old_port}
+                        save_cfg(rollback_cfg, strict_tz=True)
+                    detail = output.getvalue().strip()
+                    raise ValueError("重启新端口失败，已回滚至原端口" + (f"：{detail}" if detail else ""))
+                restarted = True
+
+            synced = _sync_guard_after_config_change(saved, guard_running=guard_running)
         browser_restart = client_evidence.browser_restart_required(sys.modules[__name__], saved)
         out = {
             "ok": True,
@@ -3844,12 +4416,20 @@ def cmd_setup(cfg, action):
                 if not checked["ok"]:
                     raise ValueError("；".join(checked["reasons"]))
                 if action == "save":
-                    if not os.path.exists(CFG_PATH) and "listen_port" not in payload:
-                        candidate["listen_port"] = pick_random_port(candidate)
+                    def _publish_setup():
+                        _ensure_private_dir(STATE_DIR)
+                        with _open_private_append(os.path.join(STATE_DIR, ".settings.lock")) as settings_lock:
+                            fcntl.flock(settings_lock, fcntl.LOCK_EX)
+                            is_fresh = not os.path.exists(CFG_PATH)
+                            merged = {**DEFAULTS, **_read_config_file(), **candidate}
+                            if is_fresh and "listen_port" not in payload:
+                                merged["listen_port"] = pick_random_port(merged)
+                            candidate["listen_port"] = merged["listen_port"]
+                            save_cfg(merged, strict_tz=True)
                     if secret is None:
-                        save_cfg(candidate, strict_tz=True)
+                        _publish_setup()
                     else:
-                        mihomo.save_secret(endpoint, secret, publish=lambda: save_cfg(candidate, strict_tz=True))
+                        mihomo.save_secret(endpoint, secret, publish=_publish_setup)
                     result["configured"] = True
                     with redirect_stdout(io.StringIO()) as output:
                         exit_code = cmd_autostart(candidate, True)

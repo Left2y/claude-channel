@@ -1,6 +1,16 @@
-# Claude 专属通道 v3.52 交接与验收记录
+# Claude 专属通道 v3.53 交接与验收记录
 
-本机安装包路径为 `outputs/Claude专属通道-v3.52-mihomo.dmg`。Git 忽略 DMG 文件。对外分发的签名、公证和源码条件见下文。
+本机安装包路径为 `outputs/Claude专属通道-v3.53-mihomo.dmg`。Git 忽略 DMG 文件。对外分发的签名、公证和源码条件见下文。
+
+## v3.53 全仓审计收口与 XNU 内核加固验收（Build 353）
+
+- **交付内容**：
+  - **High 级收口（H1–H5）**：修复 `group_now(cfg, secret=None)` 参数签名与 `.settings.lock` 锁内原子提交，`save_cfg()` 返回与 `load_cfg()` 一致的规范化快照，`cmd_switch` 切至未核验节点返回非零退出码 `1`；`verify_loop` 发现节点漂移后在候选探测前立即置 `ok=False`、关闭全部既有隧道并作废客户端证据；引入带同 UID 活进程校验与 `<=12s` TTL 的 `transition.json` 过渡窗口，端口更换（失败自动回滚）与手动换绑期间守护保持 Fail-Closed 但暂缓 `stop_sessions()`；收紧 `handle_http`（拒非 `http://`、`Transfer-Encoding` 与 HTTP 流水线，重建 `Host` + `Connection: close`，单次请求 `write_eof()`）与 SOCKS5（校验 `0x00` 方法、`RSV == 0x00`、15s 握手总超时）；实现 IDE `settings.json` JSONC 注释/尾逗号无损更新，且单个损坏 IDE 配置在守护中隔离跳过。
+  - **XNU 内核沙盒 3 项加固**：全部 5 套 `.sb` 阻断 `SYS_gethostuuid (142)` 与 `IOHIDSystem` `HIDIdleTime`；`claude_paranoid.sb` 与 `claude_desktop.sb` 补齐 `~/.claude.json.tmp.*` 原子写临时文件放行。
+  - **Medium / Low 收口（M1–M15 / L2–L5）**：`cmd_status` 纯只读、`lookup_ip_geo` 严格校验返回 IP 与 `persist=False` 零落盘、`guard off` 原子停用标记防迟到同步写回、`desktop_client` 严格解析 16 字节 Electron ASAR 树并扫描 `umber-finch.bin` 及原生探针符号、`policy_evidence` 核验 `guard-network.sb` 正文、`DEFAULTS["node_allow"]` 纳入 `US-PC-Elite|PC-Elite`、`claude-pasteboard` 限制 32 MiB 并预分配缓冲；SwiftUI `ChannelStore` 分流 `stdout`/`stderr` + 25s 超时、`mutationSeq` 屏蔽过期状态回写、清理前快照失败中止删除、终端代理复制补齐 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`、`SingletonLock` 校验 Chrome 进程路径。
+- **构建、单测与只读挂载校验**：
+  - 隔离环境下 **172 项单元测试全部通过**（含 `tests/test_v353.py` 全部 H1–H5 / M2–M14 / 3 项 XNU 真核测试）；
+  - 本机 ad-hoc 签名 + Hardened Runtime，DMG SHA-256 为 `518ff99ca9dd6de535d12693e86d36b7e8be0cf5ed8c429745c35932846f094e`，已通过 `codesign --verify --deep --strict`、`claude-pasteboard` 签名校验、`hdiutil verify` 及只读挂载验证（v3.53 / Build 353、`PNG OK`、5 套随包 `.sb` 阻断 `gethostuuid`/`pcblist_n`/`HIDIdleTime`/`localtime`、原生 9 项 `--selftest`）。
 
 ## v3.52 热修验收（Build 352）
 

@@ -11,19 +11,35 @@
 
 <p align="center">
   <a href="https://github.com/Left2y/claude-channel/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v3.52%20(Build%20352)-059669?style=flat-square" alt="Latest Release v3.52" />
+    <img src="https://img.shields.io/badge/Release-v3.53%20(Build%20353)-059669?style=flat-square" alt="Latest Release v3.53" />
   </a>
   <img src="https://img.shields.io/badge/macOS-13.0%2B%20(Ventura%2B)-111827?style=flat-square&logo=apple" alt="macOS 13.0+" />
   <img src="https://img.shields.io/badge/Arch-Apple%20Silicon%20(arm64)-0F766E?style=flat-square" alt="Apple Silicon arm64" />
   <img src="https://img.shields.io/badge/Python-3.9%2B%20(仅标准库)-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.9+, standard library only" />
   <img src="https://img.shields.io/badge/Core-Clash%20Party%20%7C%20Verge%20Rev%20%7C%20Mihomo-2563EB?style=flat-square" alt="Mihomo Core" />
-  <img src="https://img.shields.io/badge/Tests-165%20Passed-16A34A?style=flat-square" alt="165 Unit Tests" />
+  <img src="https://img.shields.io/badge/Tests-172%20Passed-16A34A?style=flat-square" alt="172 Unit Tests" />
   <img src="https://img.shields.io/badge/License-MIT-yellow?style=flat-square" alt="MIT License" />
 </p>
 
 Claude 专属通道（Mihomo 版）是一个面向 macOS 的本地代理网关与安全面板。它对接**你本机正在运行的 Clash Party、Clash Verge Rev 或独立 Mihomo 核心**，在 `127.0.0.1:10808` 开一条专属通道，只在确认「当前策略组绑定的是你选定的那个住宅节点，并且真实出口确实落在目标地区」时放行流量；一旦节点被切换、规则走错组、核心掉线或出口异常，通道会**立刻关闭已有隧道并拒绝新连接（fail-closed）**。
 
 ---
+
+## v3.53（构建号 353 · 全仓深度安全审计收口 & XNU 内核加固）
+
+- **全仓 High 级漏洞收口（H1–H5）**：
+  - 修复 `group_now(cfg, secret=None)` 参数签名与 `.settings.lock` 锁内原子提交，使合规美区节点自动跟随真正闭环，`save_cfg()` 返回与 `load_cfg()` 一致的规范化快照，`switch` 切至未核验节点返回非零退出码 `1`；
+  - 节点漂移即时锁流与断隧道：`verify_loop` 一旦发现 `now_node != bound_node`，在进入耗时候选核验前**立即**置 `ok=False`、关闭既有隧道并作废客户端证据；
+  - 端口更换与手动换绑平滑过渡窗口（`transition.json`，同 UID 活跃进程 + ≤12s 过期校验）：守护在切换窗口期内保持 Fail-Closed 锁流但暂缓 `stop_sessions()`，避免误杀正常会话；新端口重启失败自动回滚 `config.json`；
+  - 收紧普通 HTTP 代理（`handle_http`）与 SOCKS5 握手协议校验：拒绝非 `http://` 绝对 URI、`Transfer-Encoding` 与 HTTP 流水线复用，重建干净 `Host` + `Connection: close`，单次请求转发后即发送 `write_eof()`；SOCKS5 严格校验 `0x00` 方法与 `RSV == 0x00` 并限制握手总超时 15s；
+  - 开发者 IDE `settings.json` JSONC 注释与尾逗号无损更新，且单个损坏 IDE 配置在守护中隔离跳过，不再触发全局锁死或误杀 CLI 会话。
+- **XNU 内核沙盒 3 项加固**：
+  - 全部 5 套 Seatbelt 规则阻断 `SYS_gethostuuid (142)` 与 `IOHIDSystem` 的 `HIDIdleTime` 属性探针；
+  - `paranoid` 与 `desktop` 档补齐 `~/.claude.json.tmp.*` 同目录原子写临时文件放行，防止 OAuth 凭证更新报 `EPERM` 掉登录。
+- **客户端巡检、状态一致性与 SwiftUI 稳定性（M1–M15 / L2–L5）**：
+  - `desktop_client` 升级为严格 Electron ASAR 16 字节 Pickle 树解析（截断/损坏报 `warn`），同时只读巡检 `umber-finch.bin` 及 `claude-native-binding.node` / `ion-dist.asar` 探针导出符号（`readMacPlatformUuid`、`listTcpListeners`、`currentInputAgeMs`、`hardwareKeyGetOrCreate`）；
+  - `cmd_status` 纯只读、`lookup_ip_geo` 严格校验返回 IP 与 `persist=False` 零落盘、`guard off` 原子停用世代防止迟到同步写回 `settings.json`、`policy_evidence` 纳入 `guard-network.sb` 内容校验、`DEFAULTS["node_allow"]` 纳入 `US-PC-Elite|PC-Elite`；
+  - SwiftUI 子进程分流 `stdout`/`stderr` 并加 25s 超时保护、`mutationSeq` 屏蔽过期状态回写、清理前快照失败中止删除、终端代理复制补齐 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`、`SingletonLock` 校验 Chrome 进程路径，以及 `claude-pasteboard` 32 MiB 内存上限。
 
 ## v3.52（构建号 352 · 稳定性热修）
 
@@ -341,7 +357,7 @@ A：三个档位都限制写入 `~/.claude/settings.json`。请从宿主终端�
 零第三方 Swift Package、零第三方 Python 包，只需要 macOS 原生 SDK 和 Python 3.9+：
 
 ```bash
-# 1. 用临时用户目录运行 165 项回归测试
+# 1. 用临时用户目录运行 172 项回归测试
 (
   set -e
   box=$(mktemp -d)
@@ -358,8 +374,8 @@ bash build.sh
 
 # 3. 校验签名与镜像
 codesign --verify --deep --strict "build/Claude 专属通道.app"
-hdiutil verify "outputs/Claude专属通道-v3.52-mihomo.dmg"
-shasum -a 256 "outputs/Claude专属通道-v3.52-mihomo.dmg"
+hdiutil verify "outputs/Claude专属通道-v3.53-mihomo.dmg"
+shasum -a 256 "outputs/Claude专属通道-v3.53-mihomo.dmg"
 ```
 
 如需 Developer ID 签名并提交 Apple 公证：
@@ -400,7 +416,7 @@ bash build.sh
 │   ├── bridge_policy.py        # 代理目标分类与本地地址拦截
 │   └── profiles/               # daily / strict / paranoid Seatbelt 规则 + selftest
 ├── daemon/                     # LaunchAgent 守护与 CLI 包装器、Desktop/Updater 规则
-├── tests/                      # 165 项回归测试（unittest）
+├── tests/                      # 172 项回归测试（unittest）
 ├── tools/                      # 图标生成器（makeicon.swift）与本地辅助脚本
 ├── upstream-ref/               # 原版应用参考材料（仅历史对照，不参与构建）
 ├── build.sh                    # 编译、图标、签名/公证、DMG 打包
@@ -412,7 +428,7 @@ bash build.sh
 
 ## 版本与文档
 
-- 最新发布：[v3.52 (Build 352)](https://github.com/Left2y/claude-channel/releases/latest) — DMG、`.app.zip` 和 `SHA256SUMS.txt`
+- 最新发布：[v3.53 (Build 353)](https://github.com/Left2y/claude-channel/releases/latest) — DMG、`.app.zip` 和 `SHA256SUMS.txt`
 - 技术规格：[SPEC.md](./SPEC.md)
 - 逐版本验收记录：[HANDOFF.md](./HANDOFF.md)
 

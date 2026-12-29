@@ -24,7 +24,9 @@
   (iokit-property "MLB")
   (iokit-property "ROM")
   (iokit-property "IOMACAddress")
-  (iokit-property "UniqueChipID"))
+  (iokit-property "UniqueChipID")
+  (iokit-property "HIDIdleTime"))
+(deny syscall-unix (syscall-number 142))
 (deny sysctl-read
   (sysctl-name "kern.uuid")
   (sysctl-name "kern.bootuuid")

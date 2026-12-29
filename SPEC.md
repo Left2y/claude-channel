@@ -234,4 +234,11 @@ LaunchAgent `app.alma.claude-channel-guard` 使用已探测的 Python 运行守�
 - 从 Mihomo 的 `/configs` 读取 HTTP、SOCKS、混合、重定向和透明代理监听端口，合并已知代理端口及控制器端口。仅在取得监听信息后，日常两档才放开其余本地 TCP。专属桥端口继续可用。既有进程需要重启才会采用新的 Seatbelt 规则。
 - `bridge-policy allow|restricted` 写入布尔值 `bridge_allow_third_party`，缺省为真。HTTP、CONNECT 和 SOCKS5 共用 `bridge_policy.py`。域名先转为小写 ASCII，IPv4 映射地址还原成 IPv4。拒绝本地名称、私网地址、异常数字表示和遥测表中的域名。受保护目标沿用规则预检与真实连接核验。其他公网目标仅在允许第三方且通道健康时交给 Mihomo。上游 DNS 的最终解析地址不在拨号前可见。
 - `browser-launch.json` 保存经进程路径和专属配置目录核对的 Chrome 启动记录，以 PID 和进程启动时间识别同一实例。`status --json` 返回 `browser_restart_required`、`sandbox_profile` 和 `bridge_allow_third_party`。未运行的浏览器或被复用的 PID 不触发提示。
-- `paranoid` 和桌面规则允许截图目录读取及 npx、uv、Bun、pnpm 的指定缓存读写。自定义截图路径先解析符号链接，再检查目录归属。原生 `claude-pasteboard` 读取 PNG 或转换 TIFF。写入只允许在临时目录独占创建 PNG 文件，拒绝覆盖文件或通过符号链接写入。未匹配的脚本沿用系统 AppleScript 权限。
+- `paranoid` 和桌面规则允许截图目录读取及 npx、uv、Bun、pnpm 的指定缓存读写。自定义截图路径先解析符号链接，再检查目录归属。原生 `claude-pasteboard` 读取 PNG 或转换 TIFF（v3.53 限制最大 32 MiB 并预分配 hex 缓冲）。写入只允许在临时目录独占创建 PNG 文件，拒绝覆盖文件或通过符号链接写入。未匹配的脚本沿用系统 AppleScript 权限。
+
+## 17. v3.51–v3.53 安全审计收口与 XNU 内核加固
+
+- **XNU 内核沙盒扩展**：全部 5 套 Seatbelt 规则统一阻断 `sysctl` 读取 `net.inet.tcp.pcblist*` / `net.inet.udp.pcblist*`、`SYS_gethostuuid (142)` 及 `IOHIDSystem` 的 `HIDIdleTime` 属性；`claude_paranoid.sb` 与 `claude_desktop.sb` 额外放行 `~/.claude.json([.][-A-Za-z0-9_]+)+` 原子写临时文件。
+- **动态时区与合规节点自动跟随**：`verify()` 通过代理链校验的 `ipinfo.io/json`（严格核对返回 IP 一致性，dry-run / `persist=False` 零落盘）解析 `ip_tz`，优先级 `ip_tz > colo_tz > saved_tz`；桥与守护解耦静态配置指纹与动态 `effective_tz`，节点漂移时先置 `ok=False` 并关闭全部既有隧道再执行 `try_follow_group_switch`（`.settings.lock` 内复核实时节点并原子保存 `config.json` + `state.json`）。
+- **过渡窗口、协议收口与 JSONC 兼容**：`cmd_port`（失败自动回滚旧端口）与 `cmd_bind --switch` 写入 `transition.json`（同 UID 活进程 + ≤12s TTL），守护期间保持 `lock.flag` 但暂缓 `stop_sessions()`；`handle_http` 仅放行 `http://` 单次请求并强制 `Connection: close` + `write_eof()`，拒绝 `Transfer-Encoding` 与流水线；SOCKS5 校验 `0x00` 方法、`RSV == 0x00` 与 15s 握手总超时；IDE `settings.json` 支持注释/尾逗号保留且单文件损坏隔离跳过。
+- **客户端巡检、配置原子性与面板防护**：`desktop_client` 严格解析 16 字节 Electron ASAR Pickle 树并只读扫描 `umber-finch.bin` 及原生探针符号；`guard off` 在 `.recovery.lock` 内记录 `_guard_active=False` 阻止迟到同步写回 `~/.claude/settings.json`；`policy_evidence` 核验 `guard-network.sb` 正文；SwiftUI 子进程分流 `stdout`/`stderr` 并设 25s 超时，`mutationSeq` 屏蔽过期状态回写，数据清理前快照失败即中止。

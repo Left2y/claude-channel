@@ -131,7 +131,7 @@ class GuardTest(unittest.TestCase):
                 patch.object(guard, 'user_sessions', side_effect=AssertionError('host process inspection')):
             self.assertTrue(guard.enforce_policy(tracker)[0])
             self.assertTrue(guard.enforce_policy(tracker)[0])
-            verify.assert_called_once_with(cfg, secret='')
+            verify.assert_called_once_with(cfg, secret='', persist=False)
             tracker.last_verify -= cfg['verify_interval']
             self.assertTrue(guard.enforce_policy(tracker)[0])
             with patch.object(guard, 'read_cfg', return_value=dict(cfg, bound_ip='192.0.2.1')):

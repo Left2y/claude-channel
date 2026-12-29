@@ -280,8 +280,10 @@ def browser_restart_required(core, cfg):
     try:
         record = core._json_object(os.path.join(core.STATE_DIR, 'browser-launch.json'))
         start = record.get('start')
+        pid = record['pid']
         current_tz = core.effective_tz(cfg) if hasattr(core, 'effective_tz') else cfg['tz']
-        return bool(start and runtime_evidence.process_start(record['pid']) == start
+        return bool(start and runtime_evidence.process_start(pid) == start
+                    and mihomo._process_path(pid) == _CHROME
                     and (record['tz'] != current_tz or record['listen_port'] != cfg['listen_port']))
     except (OSError, KeyError, ValueError, TypeError):
         return False
@@ -300,8 +302,12 @@ def desktop_restart_required(core, cfg):
     try:
         record = core._json_object(os.path.join(core.STATE_DIR, 'desktop-launch.json'))
         start = record.get('start')
+        pid = record['pid']
         current_tz = core.effective_tz(cfg) if hasattr(core, 'effective_tz') else cfg['tz']
-        return bool(start and runtime_evidence.process_start(record['pid']) == start
+        proc_path = mihomo._process_path(pid)
+        if proc_path and proc_path != _DESKTOP:
+            return False
+        return bool(start and runtime_evidence.process_start(pid) == start
                     and (record['tz'] != current_tz or record['listen_port'] != cfg['listen_port']))
     except (OSError, KeyError, ValueError, TypeError):
         return False

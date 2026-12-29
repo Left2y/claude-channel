@@ -349,7 +349,7 @@ class EngineBoundaries(unittest.TestCase):
         self.assertEqual(result['rollback'], 'restored')
         self.assertTrue(result['can_bind_claude_only'])
         self.assertEqual(current[0], 'pre-existing-choice')
-        self.assertEqual(channel._read_config_file(), initial)
+        self.assertEqual(channel.load_cfg(), initial)
 
     def test_fallback_requires_current_bridge_and_both_core_routes(self):
         core = set(channel.PROBE_HOSTS[:2])

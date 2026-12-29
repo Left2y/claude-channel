@@ -15,7 +15,9 @@
   (sysctl-name-prefix "net.inet.udp.pcblist"))
 (deny iokit-get-properties (iokit-property "IOPlatformUUID") (iokit-property "IOPlatformSerialNumber")
   (iokit-property "serial-number") (iokit-property "board-id") (iokit-property "UniqueChipID")
-  (iokit-property "MLB") (iokit-property "ROM") (iokit-property "IOMACAddress"))
+  (iokit-property "MLB") (iokit-property "ROM") (iokit-property "IOMACAddress")
+  (iokit-property "HIDIdleTime"))
+(deny syscall-unix (syscall-number 142))
 (deny mach-lookup (global-name "com.apple.SecurityServer")
   (global-name "com.apple.coreservices.launchservicesd") (global-name "com.apple.lsd.modifydb"))
 

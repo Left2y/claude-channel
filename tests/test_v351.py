@@ -187,16 +187,16 @@ finally:
                    listen_port=45123, tz='America/New_York', tz_mode='auto', follow_group_switch=True)
         self.config.write_text(json.dumps(cfg))
 
-        # Recommended node matching covers expanded US residential carriers & rejects datacenter/non-US.
-        for good in ('美国家宽 01', 'America 2 | Verizon', 'America | Comcast', 'US | Xfinity',
+        # Recommended node matching covers expanded US residential carriers & US-PC-Elite, rejects generic DC/non-US.
+        for good in ('美国家宽 01', 'US-PC-Elite', 'America 2 | Verizon', 'America | Comcast', 'US | Xfinity',
                      'US Spectrum Residential', 'America 3 | 洛杉矶家宽'):
             self.assertTrue(channel.is_recommended_node(cfg, good), good)
-        for bad in ('US-PC-Elite', 'JP1 Tokyo', 'HK 01', 'DIRECT', 'REJECT', 'DE1 Frankfurt'):
+        for bad in ('US-DC-01', 'JP1 Tokyo', 'HK 01', 'DIRECT', 'REJECT', 'DE1 Frankfurt'):
             self.assertFalse(channel.is_recommended_node(cfg, bad), bad)
 
-        # Datacenter node is refused (fail-closed) even when follow_group_switch is True.
+        # Generic datacenter node is refused (fail-closed) even when follow_group_switch is True.
         with patch.object(channel, 'verify') as mock_verify:
-            self.assertIsNone(channel.try_follow_group_switch(cfg, 'US-PC-Elite'))
+            self.assertIsNone(channel.try_follow_group_switch(cfg, 'US-DC-01'))
             mock_verify.assert_not_called()
 
         # Disabled follow_group_switch refuses even a valid US residential node.
@@ -246,7 +246,8 @@ finally:
         self.assertTrue(json.loads(self.config.read_text())['follow_group_switch'])
 
         # Desktop restart detection catches TZ drift.
-        with patch.object(client_evidence.runtime_evidence, 'process_start', return_value='3.03'):
+        with patch.object(client_evidence.runtime_evidence, 'process_start', return_value='3.03'), \
+                patch.object(client_evidence.mihomo, '_process_path', return_value=client_evidence._DESKTOP):
             client_evidence.record_desktop(channel, 800, 'America/New_York', 45123)
             self.assertTrue(client_evidence.desktop_restart_required(channel, saved_cfg))
             client_evidence.record_desktop(channel, 800, 'America/Los_Angeles', 45123)

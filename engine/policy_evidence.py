@@ -62,6 +62,9 @@ def _selection(core, level):
     paths = [selected, baseline]
     if selected != baseline:
         paths.append(Path(core.GUARD_DIR) / permissions.RULES_NAME)
+        network = Path(core.GUARD_DIR) / 'guard-network.sb'
+        if network.exists() or network.is_symlink():
+            paths.append(network)
     return selected, baseline, {path: _generation(path) for path in paths}
 
 
@@ -125,6 +128,14 @@ def _managed(profile, bundle, marker, attached, project, cfg):
     detail = f'托管规则 {rules}{scope}。'
     if body != expected_body:
         return 'warn', detail + '导入规则与当前记录重新生成的规则有差异。' + _diff(expected_body, body)
+    network = Path(permissions.GUARD_DIR) / 'guard-network.sb'
+    if network.exists() or network.is_symlink():
+        net_data = _snapshot(network)
+        net_text = net_data.decode('utf-8')
+        expected_net = permissions.local_rules(cfg, permissions.profile_name(cfg)) or ';; bridge only\n'
+        detail += f' guard-network.sb SHA-256 {_digest(net_data)[:12]}。'
+        if net_text != expected_net:
+            return 'warn', detail + 'guard-network.sb 与当前通道/端口策略预期不一致。' + _diff(expected_net, net_text)
     return 'ok', detail + '导入段和规则正文与当前生成结果一致。'
 
 

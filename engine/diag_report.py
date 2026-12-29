@@ -217,7 +217,7 @@ def collect_report(core, cfg, *, project=None, profile="paranoid", cached_checks
         "tz_mismatch": False,
     }
     meta = {
-        "app_version": getattr(core, "APP_VERSION", "3.51"),
+        "app_version": getattr(core, "APP_VERSION", "3.52"),
         "generated_at": datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "ts": now,
         "platform": platform.platform(),
@@ -270,7 +270,7 @@ def render_markdown(report, *, extra_usernames=None):
     meta = report.get("meta") or {}
     errors = report.get("errors") or {}
     lines = [
-        f"# Claude 专属通道 脱敏诊断报告 (v{meta.get('app_version', '3.51')})",
+        f"# Claude 专属通道 脱敏诊断报告 (v{meta.get('app_version', '3.52')})",
         "",
         f"- 生成时间（UTC）：`{meta.get('generated_at', '')}`",
         f"- 系统 / 架构：`{meta.get('platform', '')}` (`{meta.get('machine', '')}`)",

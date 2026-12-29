@@ -52,6 +52,13 @@ def log(message):
         print(message, file=sys.stderr)
 
 
+def _static_cfg_snapshot(cfg):
+    """Compare only persistent config + listener/screenshot inputs; exclude dynamic effective tz."""
+    snap = {k: v for k, v in cfg.items() if k not in ('tz', 'saved_tz')}
+    snap['tz'] = cfg.get('saved_tz', core.validate_tz(cfg.get('tz')))
+    return snap
+
+
 def read_cfg():
     cfg = dict(core.DEFAULTS)
     cfg.update(core._read_config_file())
@@ -185,7 +192,7 @@ def _process_role(path, args, cli_paths):
 def user_sessions():
     uid = os.getuid()
     result = subprocess.run(['/bin/ps', '-u', str(uid), '-o', 'uid=,pid=,args='], check=True,
-                            capture_output=True, text=True, errors='replace', timeout=4)
+                            capture_output=True, text=True, errors='replace', timeout=8)
     cli_paths = _known_cli_paths()
     sessions = []
     for line in result.stdout.splitlines():
@@ -273,6 +280,7 @@ def enforce_sessions(cfg, state):
 class PolicyState:
     def __init__(self):
         self.config = None
+        self.effective_tz = None
         self.last_verify = None
         self.last_enforce = None
         self.last_heartbeat = None
@@ -303,7 +311,9 @@ def check_route(cfg, state):
                 updated_cfg, result = followed
                 cfg.update(updated_cfg)
                 cfg['saved_tz'] = core.validate_tz(cfg.get('tz'))
-                cfg['tz'] = core.effective_tz(cfg, state=result)
+                cfg['tz'] = core.effective_tz(dict(cfg, tz=cfg['saved_tz']), state=result)
+                state.config = _static_cfg_snapshot(cfg)
+                state.effective_tz = cfg['tz']
                 sync_wrapper_config(cfg)
                 enforce_wrappers(cfg)
                 state.last_verify = time.monotonic()
@@ -316,9 +326,15 @@ def check_route(cfg, state):
         result = core.verify(cfg, **options)
         if result.get('ok') is not True or result.get('node') != bound or not result.get('ip'):
             raise ValueError('真实出口核验未通过')
+        if not DRY_RUN:
+            try:
+                core.save_state(result)
+            except OSError:
+                pass
         resolved_tz = core.effective_tz(dict(cfg, tz=cfg.get('saved_tz', cfg['tz'])), state=result)
-        if resolved_tz != cfg['tz']:
-            cfg['tz'] = resolved_tz
+        cfg['tz'] = resolved_tz
+        if resolved_tz != state.effective_tz:
+            state.effective_tz = resolved_tz
             if not DRY_RUN:
                 sync_wrapper_config(cfg)
                 enforce_wrappers(cfg)
@@ -330,13 +346,21 @@ def enforce_policy(state):
     node = ''
     try:
         cfg = read_cfg()
-        if cfg != state.config:
+        static_cfg = _static_cfg_snapshot(cfg)
+        prev_static = _static_cfg_snapshot(state.config) if isinstance(state.config, dict) else state.config
+        if static_cfg != prev_static:
             state.last_verify = state.last_enforce = state.last_heartbeat = None
             if not DRY_RUN:
                 lock('正在应用通道配置')
                 refresh_profiles(cfg)
                 sync_wrapper_config(cfg)
-            state.config = cfg
+            state.config = static_cfg
+            state.effective_tz = cfg['tz']
+        elif state.effective_tz is not None and cfg['tz'] != state.effective_tz:
+            state.effective_tz = cfg['tz']
+            if not DRY_RUN:
+                sync_wrapper_config(cfg)
+                enforce_wrappers(cfg)
         now = time.monotonic()
         if not DRY_RUN and (state.last_enforce is None or now - state.last_enforce >= 8):
             enforce_wrappers(cfg)

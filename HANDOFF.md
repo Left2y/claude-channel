@@ -1,6 +1,15 @@
-# Claude 专属通道 v3.51 交接与验收记录
+# Claude 专属通道 v3.52 交接与验收记录
 
-本机安装包路径为 `outputs/Claude专属通道-v3.51-mihomo.dmg`。Git 忽略 DMG 文件。对外分发的签名、公证和源码条件见下文。
+本机安装包路径为 `outputs/Claude专属通道-v3.52-mihomo.dmg`。Git 忽略 DMG 文件。对外分发的签名、公证和源码条件见下文。
+
+## v3.52 热修验收（Build 352）
+
+- **热修内容**：
+  - 解耦 `daemon/claude_ip_guard.py` 中 `PolicyState` 的静态配置快照与运行时动态 `effective_tz`（使用独立浅拷贝排除派生 `tz` 比较），`check_route()` 核验通过后同步写入 `state.json` 并仅平滑更新 `channel_config.json` / `settings.json`，彻底消除跨时区自动跟随时触发 `lock('正在应用通道配置')` 循环振荡；放宽 `user_sessions()` 中 `/bin/ps` 超时至 8 秒。
+  - `engine/channel.py` 的 `apply_bridge_verification()` 在写入短暂 `ok=False` 状态时，对同一 `(group, bound_node)` 保留最近已核验的 `last_colo` / `last_ip_tz` / `last_ip_org`，`resolve_tz()` 在 `auto` 模式下沿用同节点线索避免重核验瞬间时区回跳。
+- **构建、单测与挂载校验**：
+  - 隔离环境下 **165 项单元测试全部通过**（新增 `tests/test_v352.py` 2 项回归测试，完整复现 `tz=America/New_York` + `colo=LAX` 多轮守护与桥交互不重锁场景）；
+  - 本机 ad-hoc 签名 + Hardened Runtime，DMG SHA-256 为 `5079b779d60db8ce0441c445b8fa35b66cd5a185f3106b26066e6321888252eb`，已通过 `codesign --verify --deep --strict`、`hdiutil verify` 及只读挂载验证（v3.52 / Build 352、`PNG OK`、9 项原生 `--selftest`）。
 
 ## v3.51 正式版验收（Build 351）
 

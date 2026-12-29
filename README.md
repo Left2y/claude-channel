@@ -11,19 +11,24 @@
 
 <p align="center">
   <a href="https://github.com/Left2y/claude-channel/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v3.51%20(Build%20351)-059669?style=flat-square" alt="Latest Release v3.51" />
+    <img src="https://img.shields.io/badge/Release-v3.52%20(Build%20352)-059669?style=flat-square" alt="Latest Release v3.52" />
   </a>
   <img src="https://img.shields.io/badge/macOS-13.0%2B%20(Ventura%2B)-111827?style=flat-square&logo=apple" alt="macOS 13.0+" />
   <img src="https://img.shields.io/badge/Arch-Apple%20Silicon%20(arm64)-0F766E?style=flat-square" alt="Apple Silicon arm64" />
   <img src="https://img.shields.io/badge/Python-3.9%2B%20(仅标准库)-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.9+, standard library only" />
   <img src="https://img.shields.io/badge/Core-Clash%20Party%20%7C%20Verge%20Rev%20%7C%20Mihomo-2563EB?style=flat-square" alt="Mihomo Core" />
-  <img src="https://img.shields.io/badge/Tests-163%20Passed-16A34A?style=flat-square" alt="163 Unit Tests" />
+  <img src="https://img.shields.io/badge/Tests-165%20Passed-16A34A?style=flat-square" alt="165 Unit Tests" />
   <img src="https://img.shields.io/badge/License-MIT-yellow?style=flat-square" alt="MIT License" />
 </p>
 
 Claude 专属通道（Mihomo 版）是一个面向 macOS 的本地代理网关与安全面板。它对接**你本机正在运行的 Clash Party、Clash Verge Rev 或独立 Mihomo 核心**，在 `127.0.0.1:10808` 开一条专属通道，只在确认「当前策略组绑定的是你选定的那个住宅节点，并且真实出口确实落在目标地区」时放行流量；一旦节点被切换、规则走错组、核心掉线或出口异常，通道会**立刻关闭已有隧道并拒绝新连接（fail-closed）**。
 
 ---
+
+## v3.52（构建号 352 · 稳定性热修）
+
+- **彻底修复跨时区动态跟随导致的守护周期性自锁振荡**：将守护 `PolicyState` 中的静态配置快照与运行时动态 `effective_tz` 完全解耦（不再因出口自动时区与 `config.json` 旧 `tz` 跨区不同而触发 `lock('正在应用通道配置')`），守护核验通过后同步更新 `state.json` 并平滑刷新 `channel_config.json` / `settings.json`。
+- **短暂重核验期间保留同节点已核验时区线索**：桥写入短暂 `ok=False` 状态时，对同一 `(group, bound_node)` 保留最近一次有效 `last_colo` / `last_ip_tz`，消除重核验瞬间时区在东西海岸间回跳；放宽守护 `ps` 进程扫描超时至 8 秒，提升睡眠唤醒稳定性。
 
 ## v3.51（构建号 351）
 
@@ -336,7 +341,7 @@ A：三个档位都限制写入 `~/.claude/settings.json`。请从宿主终端�
 零第三方 Swift Package、零第三方 Python 包，只需要 macOS 原生 SDK 和 Python 3.9+：
 
 ```bash
-# 1. 用临时用户目录运行 163 项回归测试
+# 1. 用临时用户目录运行 165 项回归测试
 (
   set -e
   box=$(mktemp -d)
@@ -353,8 +358,8 @@ bash build.sh
 
 # 3. 校验签名与镜像
 codesign --verify --deep --strict "build/Claude 专属通道.app"
-hdiutil verify "outputs/Claude专属通道-v3.51-mihomo.dmg"
-shasum -a 256 "outputs/Claude专属通道-v3.51-mihomo.dmg"
+hdiutil verify "outputs/Claude专属通道-v3.52-mihomo.dmg"
+shasum -a 256 "outputs/Claude专属通道-v3.52-mihomo.dmg"
 ```
 
 如需 Developer ID 签名并提交 Apple 公证：
@@ -395,7 +400,7 @@ bash build.sh
 │   ├── bridge_policy.py        # 代理目标分类与本地地址拦截
 │   └── profiles/               # daily / strict / paranoid Seatbelt 规则 + selftest
 ├── daemon/                     # LaunchAgent 守护与 CLI 包装器、Desktop/Updater 规则
-├── tests/                      # 163 项回归测试（unittest）
+├── tests/                      # 165 项回归测试（unittest）
 ├── tools/                      # 图标生成器（makeicon.swift）与本地辅助脚本
 ├── upstream-ref/               # 原版应用参考材料（仅历史对照，不参与构建）
 ├── build.sh                    # 编译、图标、签名/公证、DMG 打包
@@ -407,7 +412,7 @@ bash build.sh
 
 ## 版本与文档
 
-- 最新发布：[v3.51 (Build 351)](https://github.com/Left2y/claude-channel/releases/latest) — DMG、`.app.zip` 和 `SHA256SUMS.txt`
+- 最新发布：[v3.52 (Build 352)](https://github.com/Left2y/claude-channel/releases/latest) — DMG、`.app.zip` 和 `SHA256SUMS.txt`
 - 技术规格：[SPEC.md](./SPEC.md)
 - 逐版本验收记录：[HANDOFF.md](./HANDOFF.md)
 

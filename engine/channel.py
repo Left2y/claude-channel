@@ -65,7 +65,7 @@ import mihomo
 import project_permissions
 import runtime_evidence
 
-APP_VERSION = "3.51"
+APP_VERSION = "3.52"
 
 HOME = os.path.expanduser("~")
 CFG_DIR = os.path.join(HOME, ".config/alma/claude-channel")
@@ -307,6 +307,19 @@ def resolve_tz(cfg, state=None):
                 ip_tz = raw_ip_tz
             if isinstance(st.get("ip_org"), str):
                 ip_org = st["ip_org"].strip()
+    elif isinstance(st, dict) and mode == "auto":
+        last_group = st.get("last_group") or ""
+        last_node = st.get("last_node") or ""
+        same_group = not last_group or not cfg.get("group") or last_group == cfg.get("group")
+        same_node = bool(last_node) and (not cfg.get("bound_node") or last_node == cfg.get("bound_node"))
+        if same_group and same_node:
+            if isinstance(st.get("last_colo"), str):
+                colo = st["last_colo"].strip().upper()
+            raw_ip_tz = st.get("last_ip_tz", "")
+            if is_valid_tz(raw_ip_tz):
+                ip_tz = raw_ip_tz
+            if isinstance(st.get("last_ip_org"), str):
+                ip_org = st["last_ip_org"].strip()
     colo_tz = colo_to_tz(colo)
     inferred_tz = ip_tz or colo_tz
     if mode == "auto" and ip_tz:
@@ -1249,17 +1262,42 @@ def apply_bridge_verification(res):
         _close_all_tunnels()
         if STATE.get("client_evidence"):
             STATE["client_evidence"].invalidate()
+    to_save = dict(res)
+    cur_cfg = STATE.get("cfg") if isinstance(STATE.get("cfg"), dict) else {}
+    cur_group = to_save.get("group") or cur_cfg.get("group", "")
+    cur_node = to_save.get("node") or cur_cfg.get("bound_node", "")
+    if ok:
+        to_save["last_group"] = cur_group
+        to_save["last_node"] = cur_node
+        to_save["last_colo"] = (to_save.get("colo") or "").strip().upper()
+        to_save["last_ip_tz"] = to_save.get("ip_tz", "") if is_valid_tz(to_save.get("ip_tz")) else ""
+        to_save["last_ip_org"] = str(to_save.get("ip_org") or "").strip()
+    elif cur_node:
+        prev = read_state()
+        if isinstance(prev, dict):
+            prev_group = prev.get("last_group") or (prev.get("group") if prev.get("ok") is True else "")
+            prev_node = prev.get("last_node") or (prev.get("node") if prev.get("ok") is True else "")
+            if prev_node == cur_node and (not prev_group or not cur_group or prev_group == cur_group):
+                prev_colo = (prev.get("last_colo") or (prev.get("colo") if prev.get("ok") is True else "") or "").strip().upper()
+                prev_ip_tz = prev.get("last_ip_tz") or (prev.get("ip_tz") if prev.get("ok") is True else "")
+                prev_ip_org = str(prev.get("last_ip_org") or (prev.get("ip_org") if prev.get("ok") is True else "") or "").strip()
+                if prev_colo or is_valid_tz(prev_ip_tz):
+                    to_save["last_group"] = prev_group or cur_group
+                    to_save["last_node"] = prev_node
+                    to_save["last_colo"] = prev_colo
+                    to_save["last_ip_tz"] = prev_ip_tz if is_valid_tz(prev_ip_tz) else ""
+                    to_save["last_ip_org"] = prev_ip_org
     try:
-        save_state(res)
+        save_state(to_save)
     except OSError as exc:
         log(f"WARN: save_state failed: {exc}")
     if ok and isinstance(STATE.get("cfg"), dict):
-        eff_tz = res.get("effective_tz") or effective_tz(STATE["cfg"], state=res)
-        sync_key = (res.get("node", ""), eff_tz)
+        eff_tz = to_save.get("effective_tz") or effective_tz(STATE["cfg"], state=to_save)
+        sync_key = (to_save.get("node", ""), eff_tz)
         if sync_key != STATE.get("_last_synced_key"):
             STATE["_last_synced_key"] = sync_key
             try:
-                _sync_guard_after_config_change(STATE["cfg"], guard_running=bool(_launchd_pid(GUARD_LABEL)), state=res)
+                _sync_guard_after_config_change(STATE["cfg"], guard_running=bool(_launchd_pid(GUARD_LABEL)), state=to_save)
             except Exception as exc:
                 log(f"WARN: sync guard after verify failed: {exc}")
     if was != ok:

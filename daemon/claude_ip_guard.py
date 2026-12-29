@@ -222,7 +222,8 @@ def enforce_wrappers(cfg):
     bypass = 'localhost,127.0.0.1,::1'
     env = {'HTTP_PROXY': http, 'HTTPS_PROXY': http, 'ALL_PROXY': socks, 'NO_PROXY': bypass}
     env.update({key.lower(): value for key, value in env.items()})
-    env.update(DISABLE_TELEMETRY='1', DISABLE_ERROR_REPORTING='1', DISABLE_AUTOUPDATER='1', DO_NOT_TRACK='1',
+    env.update(CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1', DISABLE_TELEMETRY='1',
+               DISABLE_ERROR_REPORTING='1', DISABLE_AUTOUPDATER='1', DO_NOT_TRACK='1',
                CLAUDE_CODE_ATTRIBUTION_HEADER='0', CLAUDE_CODE_DISABLE_TERMINAL_TITLE='1')
     lang = cfg.get('lang') or core.DEFAULTS['lang']
     tz = core.validate_tz(cfg.get('tz'))
@@ -247,19 +248,25 @@ def enforce_sessions(cfg, state):
         raise ValueError('隔离工作区不能为符号链接')
     workspace.mkdir(mode=0o700, exist_ok=True)
     _, _, http, socks = core._proxy_env_urls(cfg)
-    env = dict(os.environ, TZ=cfg['tz'], LANG='en_US.UTF-8', LC_ALL='en_US.UTF-8', CLAUDE_XNU_SANDBOXED='1')
+    lang = cfg.get('lang') or core.DEFAULTS['lang']
+    env = dict(os.environ, TZ=cfg['tz'], LANG=lang, LC_ALL=lang,
+               CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1', CLAUDE_XNU_SANDBOXED='1')
     for key, value in {'HTTP_PROXY': http, 'HTTPS_PROXY': http, 'ALL_PROXY': socks, 'NO_PROXY': 'localhost,127.0.0.1,::1'}.items():
         env[key] = env[key.lower()] = value
     core.add_pasteboard_tools(env)
     flags = ['-D', f'HOME_DIR={HOME}']
     for key, value in core._desktop_profile_params(cfg).items():
         flags.extend(['-D', f'{key}={value}'])
-    subprocess.Popen(['/usr/bin/sandbox-exec', *flags,
-                      '-f', str(DESKTOP_PROFILE), '--', DESKTOP_BIN, f'--proxy-server={http}',
-                      '--proxy-bypass-list=<-loopback>', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
-                      '--webrtc-ip-handling-policy=disable_non_proxied_udp', '--lang=en-US'],
-                     env=env, cwd=workspace, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, start_new_session=True)
+    proc = subprocess.Popen(['/usr/bin/sandbox-exec', *flags,
+                             '-f', str(DESKTOP_PROFILE), '--', DESKTOP_BIN, f'--proxy-server={http}',
+                             '--proxy-bypass-list=<-loopback>', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
+                             '--webrtc-ip-handling-policy=disable_non_proxied_udp', *core._apple_locale_args(lang)],
+                            env=env, cwd=workspace, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        core.client_evidence.record_desktop(core, proc.pid, cfg['tz'], core.listen_port(cfg))
+    except (OSError, ValueError):
+        pass
     state.last_desktop = time.monotonic()
 
 
@@ -283,7 +290,26 @@ def check_route(cfg, state):
     options = {'secret': ''} if DRY_RUN else {}
     # selected_node checks the controller's rule mode, selector, bound node
     # type and currently selected node on every iteration.
-    if core.selected_node(cfg, **options) != bound:
+    try:
+        current = core.selected_node(cfg, **options)
+    except ValueError:
+        if not DRY_RUN and cfg.get('follow_group_switch', True) is True:
+            try:
+                candidate = core.group_now(cfg, **options)
+            except Exception:
+                candidate = ''
+            followed = core.try_follow_group_switch(cfg, candidate, **options) if candidate else None
+            if followed is not None:
+                updated_cfg, result = followed
+                cfg.update(updated_cfg)
+                cfg['saved_tz'] = core.validate_tz(cfg.get('tz'))
+                cfg['tz'] = core.effective_tz(cfg, state=result)
+                sync_wrapper_config(cfg)
+                enforce_wrappers(cfg)
+                state.last_verify = time.monotonic()
+                return cfg['bound_node']
+        raise
+    if current != bound:
         raise ValueError('当前节点与绑定节点不匹配')
     now = time.monotonic()
     if state.last_verify is None or now - state.last_verify >= cfg['verify_interval']:

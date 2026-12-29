@@ -201,7 +201,7 @@ main() {
   export HTTP_PROXY="http://$authority:$LISTEN_PORT" HTTPS_PROXY="http://$authority:$LISTEN_PORT"
   export ALL_PROXY="socks5h://$authority:$LISTEN_PORT" NO_PROXY='localhost,127.0.0.1,::1'
   export http_proxy="$HTTP_PROXY" https_proxy="$HTTPS_PROXY" all_proxy="$ALL_PROXY" no_proxy="$NO_PROXY"
-  unset CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
+  export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
   export DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 DISABLE_AUTOUPDATER=1 DO_NOT_TRACK=1 CLAUDE_CODE_ATTRIBUTION_HEADER=0
   [ ! -e "$GUARD_DIR/lock.flag" ] && [ ! -L "$GUARD_DIR/lock.flag" ] && fresh_status || fail '守护已锁定'
   if [ -x "$GUARD_DIR/engine/tools/claude-pasteboard" ] && [ -x "$GUARD_DIR/engine/tools/osascript" ]; then

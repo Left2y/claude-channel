@@ -11,19 +11,27 @@
 
 <p align="center">
   <a href="https://github.com/Left2y/claude-channel/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v3.50%20(Build%20350)-059669?style=flat-square" alt="Latest Release v3.50" />
+    <img src="https://img.shields.io/badge/Release-v3.51%20(Build%20351)-059669?style=flat-square" alt="Latest Release v3.51" />
   </a>
   <img src="https://img.shields.io/badge/macOS-13.0%2B%20(Ventura%2B)-111827?style=flat-square&logo=apple" alt="macOS 13.0+" />
   <img src="https://img.shields.io/badge/Arch-Apple%20Silicon%20(arm64)-0F766E?style=flat-square" alt="Apple Silicon arm64" />
   <img src="https://img.shields.io/badge/Python-3.9%2B%20(仅标准库)-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.9+, standard library only" />
   <img src="https://img.shields.io/badge/Core-Clash%20Party%20%7C%20Verge%20Rev%20%7C%20Mihomo-2563EB?style=flat-square" alt="Mihomo Core" />
-  <img src="https://img.shields.io/badge/Tests-157%20Passed-16A34A?style=flat-square" alt="157 Unit Tests" />
+  <img src="https://img.shields.io/badge/Tests-163%20Passed-16A34A?style=flat-square" alt="163 Unit Tests" />
   <img src="https://img.shields.io/badge/License-MIT-yellow?style=flat-square" alt="MIT License" />
 </p>
 
 Claude 专属通道（Mihomo 版）是一个面向 macOS 的本地代理网关与安全面板。它对接**你本机正在运行的 Clash Party、Clash Verge Rev 或独立 Mihomo 核心**，在 `127.0.0.1:10808` 开一条专属通道，只在确认「当前策略组绑定的是你选定的那个住宅节点，并且真实出口确实落在目标地区」时放行流量；一旦节点被切换、规则走错组、核心掉线或出口异常，通道会**立刻关闭已有隧道并拒绝新连接（fail-closed）**。
 
 ---
+
+## v3.51（构建号 351）
+
+- **Seatbelt 阻断内核 TCP/UDP 端口表枚举**：全部 5 套沙盒规则阻断 `sysctl` 读取 `net.inet.tcp.pcblist*` 与 `net.inet.udp.pcblist*`，防止沙盒进程内通过内核连接表直接枚举本机监听端口（常规代理套接字不受影响）。
+- **macOS 原生 `CFLocale` 进程级区域对齐**：`cmd_open_desktop` 与守护拉起 `Claude.app` 时通过进程级 `NSArgumentDomain` 参数（`-AppleLocale en_US`、`-AppleLanguages (en-US)`、`--lang=en-US`、`--webrtc-ip-handling-policy=disable_non_proxied_udp`）使进程内 `CFLocaleCopyCurrent()` 与 `TZ` 保持一致，不改动宿主机全局语言配置。
+- **动态跟随 Clash 出口真实地区时区与美国家宽切换**：`verify()` 新增按出口 IP 本地缓存的代理链校验 GeoIP 时区查询（超时/失败静默回退 `colo_to_tz(colo)`，绝不误锁通道），`resolve_tz` 优先级为 `ip_tz > colo_tz > saved_tz`；新增 `follow_group_switch`（默认开启，可经 `follow-switch on|off` 或面板开关），在策略组切至其他合规美国家宽节点并通过全量核验且无撞旧 IP 时自动跟随绑定并秒级同步 `channel_config.json` 与 `settings.json` 中的 `TZ`（误切机房、非美或 `DIRECT`/`REJECT` 仍严格 Fail-Closed 锁死）。
+- **Claude Code 非必要流量开关补齐**：全部 CLI / 沙盒 / 守护入口显式注入 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`，停用守护及 `repair` 可完整还原。
+- **`Claude.app` 版本与 `umber-finch.bin` 只读巡检**：在「安全自检」与 `doctor` 新增 `desktop_client` 巡检项，只读检查 `/Applications/Claude.app` 的版本号与 `app.asar` 头部索引（不修改桌面应用本身）。
 
 ## v3.50（构建号 350）
 
@@ -38,6 +46,7 @@ python3 -B engine/channel.py profile strict
 python3 -B engine/channel.py bridge-policy allow      # 或 restricted
 python3 -B engine/channel.py timezone auto            # 或 America/Los_Angeles
 python3 -B engine/channel.py port --randomize --json  # 或 --set <1024-65535>
+python3 -B engine/channel.py follow-switch on         # 或 off（严格固定单一节点）
 ```
 
 **目录**
@@ -327,7 +336,7 @@ A：三个档位都限制写入 `~/.claude/settings.json`。请从宿主终端�
 零第三方 Swift Package、零第三方 Python 包，只需要 macOS 原生 SDK 和 Python 3.9+：
 
 ```bash
-# 1. 用临时用户目录运行 157 项回归测试
+# 1. 用临时用户目录运行 163 项回归测试
 (
   set -e
   box=$(mktemp -d)
@@ -344,8 +353,8 @@ bash build.sh
 
 # 3. 校验签名与镜像
 codesign --verify --deep --strict "build/Claude 专属通道.app"
-hdiutil verify "outputs/Claude专属通道-v3.50-mihomo.dmg"
-shasum -a 256 "outputs/Claude专属通道-v3.50-mihomo.dmg"
+hdiutil verify "outputs/Claude专属通道-v3.51-mihomo.dmg"
+shasum -a 256 "outputs/Claude专属通道-v3.51-mihomo.dmg"
 ```
 
 如需 Developer ID 签名并提交 Apple 公证：
@@ -386,7 +395,7 @@ bash build.sh
 │   ├── bridge_policy.py        # 代理目标分类与本地地址拦截
 │   └── profiles/               # daily / strict / paranoid Seatbelt 规则 + selftest
 ├── daemon/                     # LaunchAgent 守护与 CLI 包装器、Desktop/Updater 规则
-├── tests/                      # 157 项回归测试（unittest）
+├── tests/                      # 163 项回归测试（unittest）
 ├── tools/                      # 图标生成器（makeicon.swift）与本地辅助脚本
 ├── upstream-ref/               # 原版应用参考材料（仅历史对照，不参与构建）
 ├── build.sh                    # 编译、图标、签名/公证、DMG 打包
@@ -398,7 +407,7 @@ bash build.sh
 
 ## 版本与文档
 
-- 最新发布：[v3.50 (Build 350)](https://github.com/Left2y/claude-channel/releases/latest) — DMG、`.app.zip` 和 `SHA256SUMS.txt`
+- 最新发布：[v3.51 (Build 351)](https://github.com/Left2y/claude-channel/releases/latest) — DMG、`.app.zip` 和 `SHA256SUMS.txt`
 - 技术规格：[SPEC.md](./SPEC.md)
 - 逐版本验收记录：[HANDOFF.md](./HANDOFF.md)
 

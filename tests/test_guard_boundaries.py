@@ -112,7 +112,7 @@ class GuardTest(unittest.TestCase):
                 cfgfile = home / '.claude/settings.json'
                 cfg_env = json.loads(cfgfile.read_text())['env']
                 self.assertEqual(cfg_env['https_proxy'], 'http://127.0.0.1:14421')
-                self.assertNotIn('CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC', cfg_env)
+                self.assertEqual(cfg_env['CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC'], '1')
                 self.assertEqual(cfg_env['DISABLE_TELEMETRY'], '1')
                 self.assertEqual(cfg_env['DISABLE_ERROR_REPORTING'], '1')
                 self.assertEqual(cfg_env['DISABLE_AUTOUPDATER'], '1')

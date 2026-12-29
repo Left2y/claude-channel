@@ -48,7 +48,9 @@
 (deny sysctl-read
   (sysctl-name "kern.uuid")
   (sysctl-name "kern.bootuuid")
-  (sysctl-name "hw.serialno"))
+  (sysctl-name "hw.serialno")
+  (sysctl-name-prefix "net.inet.tcp.pcblist")
+  (sysctl-name-prefix "net.inet.udp.pcblist"))
 
 ;; 2. 阻断物理定位、Wi-Fi BSSID 扫描与 LaunchServices 越权拉起
 (deny mach-lookup

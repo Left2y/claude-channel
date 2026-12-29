@@ -29,7 +29,7 @@ struct LaunchCenterView: View {
                     lockBanner
                 }
 
-                if store.status?.browserRestartRequired == true {
+                if store.status?.clientRestartRequired == true {
                     browserRestartBanner
                 }
 
@@ -196,6 +196,19 @@ struct LaunchCenterView: View {
                         }
                     }
 
+                    serviceSwitchTile(
+                        title: "自动跟随美国家宽切换",
+                        subtitle: store.followGroupSwitch
+                            ? "切至其他合规美国家宽时自动复验并同步出口时区（非美/机房仍锁死）"
+                            : "严格固定单一绑定节点，任何切换均锁死",
+                        active: store.followGroupSwitch,
+                        actionId: "follow_switch",
+                        buttonTitle: store.followGroupSwitch ? "改为固定" : "开启跟随",
+                        runningTitle: "更新中…"
+                    ) {
+                        store.followGroupSwitch.toggle()
+                    }
+
                     Divider()
 
                     HStack(spacing: 10) {
@@ -275,7 +288,7 @@ struct LaunchCenterView: View {
     private var tzMismatchBanner: some View {
         let current = store.status?.validatedTimezone ?? ""
         let colo = store.status?.colo ?? ""
-        let inferred = store.status?.coloTz ?? ""
+        let inferred = store.status?.inferredTimezone ?? ""
         return HStack(alignment: .center, spacing: 12) {
             Image(systemName: "clock.badge.exclamationmark.fill")
                 .foregroundColor(Brand.orange)
@@ -284,7 +297,7 @@ struct LaunchCenterView: View {
                 Text("手动时区与出口地区不一致")
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundColor(Brand.orange)
-                Text("当前手动时区 \(current) 与出口 \(colo) 推断时区 \(inferred) 不一致，可切换为自动跟随出口地区。")
+                Text("当前手动时区 \(current) 与出口 \(colo.isEmpty ? "IP" : colo) 推断时区 \(inferred) 不一致，可切换为自动跟随出口地区。")
                     .font(.system(size: 12))
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -307,15 +320,18 @@ struct LaunchCenterView: View {
     }
 
     private var browserRestartBanner: some View {
-        HStack(alignment: .center, spacing: 12) {
+        let both = store.status?.browserRestartRequired == true && store.status?.desktopRestartRequired == true
+        let targetName = both ? "专用浏览器与 Claude 桌面版"
+            : (store.status?.desktopRestartRequired == true ? "Claude 桌面版" : "专用浏览器")
+        return HStack(alignment: .center, spacing: 12) {
             Image(systemName: "arrow.clockwise.circle.fill")
                 .foregroundColor(Brand.orange)
                 .font(.system(size: 18))
             VStack(alignment: .leading, spacing: 3) {
-                Text("专用浏览器需要重启")
+                Text("\(targetName)需要重启")
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundColor(Brand.orange)
-                Text("通道端口或时区已变更，请退出专用浏览器应用后重新启动。")
+                Text("通道端口或出口时区已变更，请退出\(targetName)后重新启动以同步新配置。")
                     .font(.system(size: 12))
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

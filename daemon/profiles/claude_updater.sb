@@ -7,7 +7,12 @@
 (define shipit (string-append cache-root "/com.anthropic.claudefordesktop.ShipIt"))
 
 (deny network* appleevent-send nvram*)
-(deny sysctl-read (sysctl-name "hw.serialno") (sysctl-name "kern.uuid") (sysctl-name "kern.bootuuid"))
+(deny sysctl-read
+  (sysctl-name "hw.serialno")
+  (sysctl-name "kern.uuid")
+  (sysctl-name "kern.bootuuid")
+  (sysctl-name-prefix "net.inet.tcp.pcblist")
+  (sysctl-name-prefix "net.inet.udp.pcblist"))
 (deny iokit-get-properties (iokit-property "IOPlatformUUID") (iokit-property "IOPlatformSerialNumber")
   (iokit-property "serial-number") (iokit-property "board-id") (iokit-property "UniqueChipID")
   (iokit-property "MLB") (iokit-property "ROM") (iokit-property "IOMACAddress"))

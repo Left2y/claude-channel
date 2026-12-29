@@ -65,7 +65,7 @@ import mihomo
 import project_permissions
 import runtime_evidence
 
-APP_VERSION = "3.50"
+APP_VERSION = "3.51"
 
 HOME = os.path.expanduser("~")
 CFG_DIR = os.path.join(HOME, ".config/alma/claude-channel")
@@ -85,26 +85,29 @@ _ZONEINFO_DIR = "/usr/share/zoneinfo"
 
 COLO_TZ_MAP = {
     # US Pacific
-    **dict.fromkeys(("LAX", "SJC", "SFO", "SEA", "SAN", "PDX", "SMF", "LAS", "OAK", "RNO", "FAT", "SNA"), "America/Los_Angeles"),
+    **dict.fromkeys(("LAX", "SJC", "SFO", "SEA", "SAN", "PDX", "SMF", "LAS", "OAK", "RNO", "FAT", "SNA",
+                     "SBA", "BUR", "ONT", "LGB", "EUG", "GEG"), "America/Los_Angeles"),
     # US Mountain & Arizona
     **dict.fromkeys(("DEN", "SLC", "ABQ", "BOI", "COS", "ELP"), "America/Denver"),
     **dict.fromkeys(("PHX", "TUS"), "America/Phoenix"),
     # US Central
-    **dict.fromkeys(("DFW", "IAH", "AUS", "ORD", "MSP", "STL", "MCI", "SAT", "MSY", "MEM", "BNA", "MKE", "OKC", "OMA", "TUL", "DAL", "HOU"), "America/Chicago"),
+    **dict.fromkeys(("DFW", "IAH", "AUS", "ORD", "MSP", "STL", "MCI", "SAT", "MSY", "MEM", "BNA", "MKE",
+                     "OKC", "OMA", "TUL", "DAL", "HOU", "DSM", "LIT", "BHM", "HSV", "MSN", "ICT"), "America/Chicago"),
     # US Eastern
-    **dict.fromkeys(("EWR", "JFK", "LGA", "IAD", "DCA", "BWI", "BOS", "MIA", "ATL", "CLT", "PHL", "DTW", "MCO", "TPA", "FLL", "RDU", "PIT", "CLE", "CMH", "IND", "JAX", "BUF", "RIC", "ORF", "BHM", "CVG", "SDF"), "America/New_York"),
+    **dict.fromkeys(("EWR", "JFK", "LGA", "IAD", "DCA", "BWI", "BOS", "MIA", "ATL", "CLT", "PHL", "DTW",
+                     "MCO", "TPA", "FLL", "RDU", "PIT", "CLE", "CMH", "IND", "JAX", "BUF", "RIC", "ORF",
+                     "CVG", "SDF", "GSP", "CHS", "SAV", "PBI", "RSW", "SRQ", "SYR", "ROC", "ALB", "PVD",
+                     "BDL", "MHT", "PWM", "GSO", "BTV", "LEX", "TYS", "DAY", "GRR"), "America/New_York"),
     # US Alaska & Hawaii
-    "ANC": "America/Anchorage",
-    "HNL": "Pacific/Honolulu",
-    # Canada
-    "YVR": "America/Vancouver",
-    "YYC": "America/Edmonton",
-    "YEG": "America/Edmonton",
-    "YWG": "America/Winnipeg",
-    "YYZ": "America/Toronto",
-    "YUL": "America/Toronto",
-    "YOW": "America/Toronto",
+    **dict.fromkeys(("ANC", "FAI", "JNU"), "America/Anchorage"),
+    **dict.fromkeys(("HNL", "OGG", "KOA"), "Pacific/Honolulu"),
+    # Canada & Mexico
+    **dict.fromkeys(("YVR", "YYJ", "YXX"), "America/Vancouver"),
+    **dict.fromkeys(("YYC", "YEG"), "America/Edmonton"),
+    **dict.fromkeys(("YWG", "YQR", "YXE"), "America/Winnipeg"),
+    **dict.fromkeys(("YYZ", "YUL", "YOW", "YQB"), "America/Toronto"),
     "YHZ": "America/Halifax",
+    **dict.fromkeys(("MEX", "GDL", "MTY"), "America/Mexico_City"),
     # Europe
     **dict.fromkeys(("LHR", "MAN"), "Europe/London"),
     "DUB": "Europe/Dublin",
@@ -147,11 +150,12 @@ DEFAULTS = {
     "listen_port": 10808,
     "sandbox_profile": "strict",
     "bridge_allow_third_party": True,
+    "follow_group_switch": True,
     # 上游：mihomo 混合端口
     "upstream_host": "127.0.0.1",
     "upstream_port": 7890,
     # 节点判定：必须命中 allow，且不能命中 deny
-    "node_allow": r"(美国家宽|America\s*\d*\s*[｜|]\s*(ATT|COX|RCN|Frontier|T-Mobile)|Residential|住宅IP)",
+    "node_allow": r"(美国家宽|America\s*\d*\s*[｜|].*(?:ATT|COX|RCN|Frontier|T-Mobile|Verizon|Comcast|Xfinity|Spectrum|Charter|Optimum|家宽)|(?:US|USA|United\s*States).*(?:ATT|COX|RCN|Frontier|T-Mobile|Verizon|Comcast|Xfinity|Spectrum|Charter|Optimum|家宽|Residential|住宅)|Residential|住宅IP)",
     "node_deny": r"(日本|JP\d|HK|香港|台湾|TW\d|SG\d|新加坡|Germany|DE\d|DIRECT|REJECT)",
     # 出口核验
     "trace_url": "https://claude.ai/cdn-cgi/trace",
@@ -191,32 +195,139 @@ def colo_to_tz(colo):
     return tz if tz and is_valid_tz(tz) else ""
 
 
+def _apple_locale_args(lang):
+    """Derive process-scoped macOS NSArgumentDomain locale args and Chromium --lang."""
+    raw = (lang or DEFAULTS["lang"]).split(".", 1)[0].split("@", 1)[0].strip()
+    if not re.fullmatch(r"[A-Za-z]{2,3}(?:_[A-Za-z]{2,4})?", raw):
+        raw = "en_US"
+    bcp47 = raw.replace("_", "-")
+    return [
+        f"--lang={bcp47}",
+        "-AppleLocale", raw,
+        "-AppleLanguages", f"({bcp47})",
+    ]
+
+
+_GEOIP_CACHE_TTL = 7 * 86400
+_GEOIP_CACHE_MAX = 128
+
+
+def _geoip_cache_path():
+    return os.path.join(STATE_DIR, "geoip_cache.json")
+
+
+def _read_geoip_cache():
+    path = _geoip_cache_path()
+    try:
+        if os.path.islink(path) or not os.path.isfile(path):
+            return {}
+        with open(path, encoding="utf-8") as stream:
+            data = json.load(stream)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_geoip_cache(cache):
+    try:
+        if len(cache) > _GEOIP_CACHE_MAX:
+            items = sorted(
+                ((k, v) for k, v in cache.items() if isinstance(v, dict)),
+                key=lambda kv: kv[1].get("ts", 0),
+                reverse=True,
+            )[:_GEOIP_CACHE_MAX]
+            cache = dict(items)
+        _ensure_private_dir(STATE_DIR)
+        write_json(_geoip_cache_path(), cache, mode=0o600)
+    except OSError:
+        pass
+
+
+def lookup_ip_geo(cfg, ip, secret=None, *, timeout=2.5):
+    """Resolve real egress IP timezone via verified ipinfo.io proxy chain, with per-IP local cache."""
+    if not isinstance(ip, str) or not ip.strip():
+        return {}
+    try:
+        addr = ipaddress.ip_address(ip.strip())
+    except ValueError:
+        return {}
+    ip_key = str(addr)
+    now = int(time.time())
+    cache = _read_geoip_cache()
+    cached = cache.get(ip_key)
+    if (isinstance(cached, dict) and type(cached.get("ts")) is int
+            and 0 <= now - cached["ts"] <= _GEOIP_CACHE_TTL and is_valid_tz(cached.get("tz"))):
+        return {"tz": cached["tz"], "org": str(cached.get("org") or ""), "cached": True}
+    if not addr.is_global:
+        return {}
+    conn = None
+    try:
+        conn = VerifiedHTTPSConnection(cfg, "ipinfo.io", secret, timeout=timeout)
+        conn.request("GET", "/json", headers={"Host": "ipinfo.io", "Accept": "application/json", "Connection": "close"})
+        reply = conn.getresponse()
+        if reply.status != 200:
+            return {}
+        payload = json.loads(reply.read(8192).decode("utf-8", "replace"))
+        if not isinstance(payload, dict):
+            return {}
+        tz = payload.get("timezone", "")
+        org = str(payload.get("org") or "").strip()[:120]
+        if not is_valid_tz(tz):
+            return {}
+        cache[ip_key] = {"tz": tz, "org": org, "ts": now}
+        _write_geoip_cache(cache)
+        return {"tz": tz, "org": org, "cached": False}
+    except Exception:
+        return {}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def resolve_tz(cfg, state=None):
-    """Resolve effective timezone from tz_mode ('auto' | 'manual') and latest valid egress colo."""
+    """Resolve effective timezone from tz_mode ('auto' | 'manual'), egress ip_tz, and colo."""
     cfg = cfg or {}
     mode = validate_tz_mode(cfg.get("tz_mode"), default="auto")
     saved_tz = validate_tz(cfg.get("tz"))
     st = state if isinstance(state, dict) else read_state()
     colo = ""
+    ip_tz = ""
+    ip_org = ""
     if isinstance(st, dict) and st.get("ok") is True:
         same_group = not st.get("group") or not cfg.get("group") or st.get("group") == cfg.get("group")
         same_node = not cfg.get("bound_node") or st.get("node") == cfg.get("bound_node")
-        if same_group and same_node and isinstance(st.get("colo"), str):
-            colo = st["colo"].strip().upper()
+        if same_group and same_node:
+            if isinstance(st.get("colo"), str):
+                colo = st["colo"].strip().upper()
+            raw_ip_tz = st.get("ip_tz", "")
+            if is_valid_tz(raw_ip_tz):
+                ip_tz = raw_ip_tz
+            if isinstance(st.get("ip_org"), str):
+                ip_org = st["ip_org"].strip()
     colo_tz = colo_to_tz(colo)
-    if mode == "auto" and colo_tz:
+    inferred_tz = ip_tz or colo_tz
+    if mode == "auto" and ip_tz:
+        effective = ip_tz
+        source = "ip"
+    elif mode == "auto" and colo_tz:
         effective = colo_tz
         source = "colo"
     else:
         effective = saved_tz
         source = "manual" if mode == "manual" else "config"
-    mismatch = bool(mode == "manual" and colo_tz and saved_tz != colo_tz)
+    mismatch = bool(mode == "manual" and inferred_tz and saved_tz != inferred_tz)
     return {
         "tz": effective,
         "tz_mode": mode,
         "saved_tz": saved_tz,
         "colo": colo,
         "colo_tz": colo_tz,
+        "ip_tz": ip_tz,
+        "ip_org": ip_org,
+        "inferred_tz": inferred_tz,
         "tz_mismatch": mismatch,
         "tz_source": source,
     }
@@ -605,16 +716,17 @@ def check_proxy_chain(cfg, source_port, host, port, secret=None, *, kill_on_mism
 
 
 class VerifiedHTTPSConnection(http.client.HTTPSConnection):
-    def __init__(self, cfg, host, secret):
-        super().__init__(host, timeout=6, context=ssl.create_default_context())
+    def __init__(self, cfg, host, secret, timeout=6):
+        super().__init__(host, timeout=timeout, context=ssl.create_default_context())
         self.cfg = cfg
         self.probe_host = host
         self.secret = secret
+        self.connect_timeout = timeout
 
     def connect(self):
         # Validate the very socket that will carry TLS, before sending a request.
         upstream = _validate_loopback_host(self.cfg["upstream_host"])
-        sock = socket.create_connection((upstream, self.cfg["upstream_port"]), timeout=6)
+        sock = socket.create_connection((upstream, self.cfg["upstream_port"]), timeout=self.connect_timeout)
         try:
             with sock.makefile("rb") as reader:
                 sock.sendall(b"\x05\x01\x00")
@@ -675,7 +787,8 @@ def _probe_route_with_retry(cfg, host, secret):
 
 def verify(cfg, *, all_hosts=False, secret=None):
     res = {"ok": False, "ts": int(time.time()), "group": cfg["group"],
-           "node": "", "ip": "", "family": "", "loc": "", "colo": "", "reasons": [], "checks": []}
+           "node": "", "ip": "", "family": "", "loc": "", "colo": "",
+           "ip_tz": "", "ip_org": "", "effective_tz": "", "reasons": [], "checks": []}
     try:
         res["node"] = selected_node(cfg, secret)
     except (ValueError, mihomo.ControllerError) as exc:
@@ -706,6 +819,13 @@ def verify(cfg, *, all_hosts=False, secret=None):
             res["checks"].append({"host": host, "ok": True,
                                   "detail": f"{cfg['group']} → {res['node']}"})
     res["ok"] = not res["reasons"]
+    if res["ok"] and res.get("ip"):
+        geo = lookup_ip_geo(cfg, res["ip"], secret=secret)
+        if geo.get("tz"):
+            res["ip_tz"] = geo["tz"]
+        if geo.get("org"):
+            res["ip_org"] = geo["org"]
+    res["effective_tz"] = effective_tz(cfg, state=res)
     try:
         snap = exit_history.check_collision(STATE_DIR, res.get("ip", ""))
     except OSError:
@@ -1077,6 +1197,49 @@ def _close_all_tunnels():
             pass
 
 
+def try_follow_group_switch(cfg, now_node, *, secret=None):
+    """Auto-follow a group switch only when follow_group_switch is enabled and target passes full US residential verify."""
+    if cfg.get("follow_group_switch", True) is not True:
+        return None
+    if not isinstance(now_node, str) or not now_node.strip() or now_node == cfg.get("bound_node"):
+        return None
+    if not is_recommended_node(cfg, now_node):
+        return None
+    candidate = {**cfg, "bound_node": now_node}
+    if not cfg.get("pin_bound_ip"):
+        candidate.pop("bound_ip", None)
+    try:
+        res = verify(candidate, all_hosts=True, secret=secret)
+    except Exception:
+        return None
+    if res.get("ok") is not True or res.get("post_reset_ip_collision"):
+        return None
+    try:
+        if group_now(candidate, secret) != now_node:
+            return None
+    except Exception:
+        return None
+    try:
+        _ensure_private_dir(STATE_DIR)
+        with _open_private_append(os.path.join(STATE_DIR, ".settings.lock")) as settings_lock:
+            fcntl.flock(settings_lock, fcntl.LOCK_EX)
+            current = {**DEFAULTS, **_read_config_file()}
+            if current.get("follow_group_switch", True) is not True:
+                return None
+            current["bound_node"] = now_node
+            if not current.get("pin_bound_ip"):
+                current.pop("bound_ip", None)
+            saved = save_cfg(current, strict_tz=True)
+        save_state(res)
+        _sync_guard_after_config_change(saved, guard_running=bool(_launchd_pid(GUARD_LABEL)), state=res)
+        log(f"已自动跟随策略组切换至美国家宽节点：{now_node}（{mask(res.get('ip', ''))} "
+            f"{res.get('loc', '')}/{res.get('colo', '')}，时区 {res.get('effective_tz', '')}）")
+        return saved, res
+    except (OSError, ValueError) as exc:
+        log(f"WARN: 自动跟随切换保存失败：{exc}")
+        return None
+
+
 def apply_bridge_verification(res):
     was = STATE["ok"]
     ok = bool(res.get("ok"))
@@ -1090,6 +1253,15 @@ def apply_bridge_verification(res):
         save_state(res)
     except OSError as exc:
         log(f"WARN: save_state failed: {exc}")
+    if ok and isinstance(STATE.get("cfg"), dict):
+        eff_tz = res.get("effective_tz") or effective_tz(STATE["cfg"], state=res)
+        sync_key = (res.get("node", ""), eff_tz)
+        if sync_key != STATE.get("_last_synced_key"):
+            STATE["_last_synced_key"] = sync_key
+            try:
+                _sync_guard_after_config_change(STATE["cfg"], guard_running=bool(_launchd_pid(GUARD_LABEL)), state=res)
+            except Exception as exc:
+                log(f"WARN: sync guard after verify failed: {exc}")
     if was != ok:
         msg = f"{res.get('node', '')} / {mask(res.get('ip', ''))} ({res.get('loc', '')})" if ok else STATE["reason"]
         log(f"通道{'解锁' if ok else '锁死'}：{msg}")
@@ -1113,7 +1285,20 @@ async def verify_loop(cfg):
                 if reason:
                     raise ValueError(reason)
                 await asyncio.to_thread(check_mihomo_mode, cfg)
-                if not cfg.get("bound_node") or await asyncio.to_thread(group_now, cfg) != cfg["bound_node"]:
+                now_node = await asyncio.to_thread(group_now, cfg)
+                if not cfg.get("bound_node") or now_node != cfg["bound_node"]:
+                    followed = None
+                    if cfg.get("bound_node") and now_node and cfg.get("follow_group_switch", True) is True:
+                        followed = await asyncio.to_thread(try_follow_group_switch, cfg, now_node)
+                    if followed is not None:
+                        cfg, result = followed
+                        STATE["cfg"] = cfg
+                        if forced_lock():
+                            raise ValueError(forced_lock())
+                        apply_bridge_verification(result)
+                        last_checked = time.monotonic()
+                        await asyncio.sleep(1.5)
+                        continue
                     raise ValueError("当前节点与绑定节点不一致，请切回绑定节点")
                 if not STATE["ok"] or time.monotonic() - last_checked >= cfg["verify_interval"]:
                     result = await asyncio.to_thread(verify, cfg)
@@ -1378,8 +1563,11 @@ def cmd_status(cfg, as_json=False):
         "bound_node": cfg.get("bound_node", ""),
         "tz": tz_info["tz"],
         "tz_mode": tz_info["tz_mode"],
+        "tz_source": tz_info["tz_source"],
         "saved_tz": tz_info["saved_tz"],
         "colo_tz": tz_info["colo_tz"],
+        "ip_tz": tz_info["ip_tz"],
+        "ip_org": tz_info["ip_org"],
         "tz_mismatch": tz_info["tz_mismatch"],
         "tz_valid": cfg.get("tz_valid", is_valid_tz(cfg.get("tz"))),
         "locked": locked,
@@ -1387,7 +1575,9 @@ def cmd_status(cfg, as_json=False):
         "guard_running": guard_running,
         "sandbox_profile": project_permissions.profile_name(cfg),
         "bridge_allow_third_party": cfg.get("bridge_allow_third_party", True) is True,
+        "follow_group_switch": cfg.get("follow_group_switch", True) is True,
         "browser_restart_required": client_evidence.browser_restart_required(sys.modules[__name__], cfg),
+        "desktop_restart_required": client_evidence.desktop_restart_required(sys.modules[__name__], cfg),
         "watch_running": bool(watch_pid > 0),
         "watch_pid": watch_pid,
         "desktop_installed": os.path.exists("/Applications/Claude.app"),
@@ -1406,14 +1596,18 @@ def cmd_status(cfg, as_json=False):
         how = "端口被别的程序占着" if up else "未启动"
     if out["browser_restart_required"]:
         print("请重启专属浏览器以应用新的时区或端口")
+    if out["desktop_restart_required"]:
+        print("请重启 Claude 桌面版以应用新的时区或端口")
     print(f"通道监听 : {out['listen']}  [{how}]")
     print(f"策略组   : {cfg['group']}  →  {out['node'] or '<未读>'}")
     fam = f"（{out['family']}）" if out.get("family") else ""
     print(f"真实出口 : {out['egress_ip']}{fam}  {out['loc']}/{out['colo']}")
-    tz_mode_text = "自动跟随出口" if out["tz_mode"] == "auto" else "手动指定"
+    tz_source_map = {"ip": "自动 · 出口 IP", "colo": "自动 · 出口 colo", "config": "自动 · 默认回退", "manual": "手动指定"}
+    tz_mode_text = tz_source_map.get(out["tz_source"], "自动跟随出口")
     print(f"通道时区 : {out['tz']}  [{tz_mode_text}]")
     if out["tz_mismatch"]:
-        print(f"⚠️ 时区错位提示：当前手动时区 {out['saved_tz']} 与出口 {out['colo']} 推断时区 {out['colo_tz']} 不一致")
+        inferred = out["ip_tz"] or out["colo_tz"]
+        print(f"⚠️ 时区错位提示：当前手动时区 {out['saved_tz']} 与出口推断时区 {inferred} 不一致")
     print(f"48h 出口 : {eh_summary['unique_ips']} 个唯一 IP · {eh_summary['drift_count']} 次漂移")
     if collision:
         print(f"⚠️ 清理后撞旧 IP 告警 (post_reset_ip_collision)：{reset_snap.get('message') or '请更换住宅节点'}")
@@ -1530,7 +1724,7 @@ def cmd_run(cfg, argv):
     env["TZ"] = effective_tz(cfg, state=res)
     env["LANG"] = cfg["lang"]
     env["LC_ALL"] = cfg["lang"]
-    env.pop("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", None)
+    env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
     env["DISABLE_TELEMETRY"] = "1"
     env["DISABLE_ERROR_REPORTING"] = "1"
     env["DISABLE_AUTOUPDATER"] = "1"
@@ -1589,6 +1783,7 @@ def cmd_open_desktop(cfg):
     env["TZ"] = effective_tz(cfg, state=st)
     env["LANG"] = cfg.get("lang") or DEFAULTS["lang"]
     env["LC_ALL"] = env["LANG"]
+    env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
     env["CLAUDE_XNU_SANDBOXED"] = "1"
 
     cmd = [
@@ -1601,6 +1796,8 @@ def cmd_open_desktop(cfg):
         f"--proxy-server={http_proxy}",
         "--proxy-bypass-list=<-loopback>",
         "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+        "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+        *_apple_locale_args(env["LANG"]),
     ]
     try:
         proc = subprocess.Popen(
@@ -1619,6 +1816,10 @@ def cmd_open_desktop(cfg):
     if rc is not None:
         print(f"沙盒启动进程已退出（{rc}），请完全退出已打开的 Claude 桌面版再重试", file=sys.stderr)
         return 1
+    try:
+        client_evidence.record_desktop(sys.modules[__name__], proc.pid, env["TZ"], listen_port(cfg))
+    except (OSError, ValueError):
+        pass
     print(f"🟢 已在 XNU 沙盒中启动 Claude 桌面版（pid {proc.pid}，代理 {http_proxy}）")
     return 0
 
@@ -1736,7 +1937,7 @@ def cmd_sandbox(cfg, profile, argv, skip_verify=False):
     env["TZ"] = effective_tz(cfg, state=None if skip_verify else res)
     env["LANG"] = cfg["lang"]
     env["LC_ALL"] = cfg["lang"]
-    env.pop("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", None)
+    env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
     env["DISABLE_TELEMETRY"] = "1"
     env["DISABLE_ERROR_REPORTING"] = "1"
     env["DISABLE_AUTOUPDATER"] = "1"
@@ -1894,11 +2095,16 @@ import ctypes, errno, os, socket, subprocess, sys
 upstream_port = int(sys.argv[1])
 home = os.path.expanduser("~")
 
-# 1. Verify hardware UUID via sysctl is blocked.
-libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+# 1. Verify hardware UUID and TCP/UDP PCB port table sysctl reads are blocked.
+libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
 sz = ctypes.c_size_t(64)
 buf = ctypes.create_string_buffer(64)
 assert libc.sysctlbyname(b"kern.uuid", buf, ctypes.byref(sz), None, 0) != 0, "kern.uuid exposed"
+for pcb_mib in (b"net.inet.tcp.pcblist_n", b"net.inet.tcp.pcblist64"):
+    pcb_sz = ctypes.c_size_t(0)
+    ctypes.set_errno(0)
+    pcb_rc = libc.sysctlbyname(pcb_mib, None, ctypes.byref(pcb_sz), None, 0)
+    assert pcb_rc == -1 and ctypes.get_errno() == errno.EPERM, f"{pcb_mib.decode()} exposed: rc={pcb_rc} errno={ctypes.get_errno()}"
 
 # 2. Verify ioreg process execution is blocked.
 try:
@@ -1972,25 +2178,74 @@ def is_proxy_node(node):
 
 
 def is_recommended_node(cfg, name):
-    return bool(re.search(cfg["node_allow"], name) and not re.search(cfg["node_deny"], name))
+    return bool(re.search(cfg["node_allow"], name, re.IGNORECASE) and not re.search(cfg["node_deny"], name, re.IGNORECASE))
+
+
+def desktop_client_check(app_path="/Applications/Claude.app"):
+    """Read-only inspection of installed Claude.app version and ASAR header for umber-finch.bin."""
+    key, title = "desktop_client", "Claude 桌面端组件巡检"
+    if not os.path.isdir(app_path):
+        return {"key": key, "title": title, "state": "na",
+                "detail": "未检测到 /Applications/Claude.app，跳过桌面端组件巡检"}
+    ver = "未知版本"
+    plist_path = os.path.join(app_path, "Contents/Info.plist")
+    try:
+        with open(plist_path, "rb") as stream:
+            info = plistlib.load(stream)
+        short_ver = str(info.get("CFBundleShortVersionString") or "").strip()
+        build_ver = str(info.get("CFBundleVersion") or "").strip()
+        if short_ver and build_ver and build_ver != short_ver:
+            ver = f"{short_ver} ({build_ver})"
+        elif short_ver or build_ver:
+            ver = short_ver or build_ver
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        pass
+    asar_path = os.path.join(app_path, "Contents/Resources/app.asar")
+    if not os.path.isfile(asar_path):
+        return {"key": key, "title": title, "state": "na",
+                "detail": f"Claude.app v{ver} 未包含 app.asar，跳过载荷索引检查"}
+    try:
+        with open(asar_path, "rb") as stream:
+            lead = stream.read(16)
+            if len(lead) == 16:
+                _, header_pickle_sz, _, header_str_sz = struct.unpack("<IIII", lead)
+                header_len = min(max(header_pickle_sz, header_str_sz, 0), 8 * 1024 * 1024)
+                header_bytes = stream.read(header_len if header_len > 0 else 4 * 1024 * 1024)
+            else:
+                header_bytes = lead
+    except OSError as exc:
+        return {"key": key, "title": title, "state": "warn",
+                "detail": f"Claude.app v{ver} 的 app.asar 无法读取（{exc}）"}
+    if b"umber-finch.bin" in header_bytes:
+        return {"key": key, "title": title, "state": "warn",
+                "detail": f"检测到 Claude.app v{ver} 含 umber-finch.bin 设备检查载荷，建议升级至 20.3155.2+；当前已由 XNU 沙盒隔离端口表、时区与 Locale"}
+    return {"key": key, "title": title, "state": "ok",
+            "detail": f"Claude.app v{ver} 未检出 umber-finch.bin 载荷"}
 
 
 def local_access_check(cfg, state=None):
     level = project_permissions.profile_name(cfg)
     third_party = "允许第三方公网服务" if cfg.get("bridge_allow_third_party", True) is True else "仅允许受保护的服务"
     tz_info = resolve_tz(cfg, state=state)
-    tz_tag = "自动" if tz_info["tz_mode"] == "auto" else "手动"
+    tz_tag_map = {"ip": "自动·IP", "colo": "自动·colo", "config": "自动", "manual": "手动"}
+    tz_tag = tz_tag_map.get(tz_info["tz_source"], "自动" if tz_info["tz_mode"] == "auto" else "手动")
     port = listen_port(cfg)
-    details = [f"守护档位 {level}", third_party, f"端口 {port}", f"时区 {tz_info['tz']}（{tz_tag}）"]
+    follow_text = "跟随家宽切换" if cfg.get("follow_group_switch", True) is True else "固定单节点"
+    details = [f"守护档位 {level}", third_party, follow_text, f"端口 {port}", f"时区 {tz_info['tz']}（{tz_tag}）"]
     state_val = "ok"
     if tz_info["tz_mismatch"]:
         state_val = "warn"
-        details.append(f"手动时区与出口 {tz_info['colo']} 推断时区（{tz_info['colo_tz']}）不一致")
+        inferred = tz_info["inferred_tz"] or tz_info["colo_tz"]
+        src = tz_info["colo"] or "当前出口"
+        details.append(f"手动时区与 {src} 推断时区（{inferred}）不一致")
     if port == 10808:
         details.append("仍使用旧版默认端口 10808，可在面板随机更换高位端口")
     if client_evidence.browser_restart_required(sys.modules[__name__], cfg):
         state_val = "warn"
         details.append("请重启专属浏览器以应用新的时区或端口")
+    if client_evidence.desktop_restart_required(sys.modules[__name__], cfg):
+        state_val = "warn"
+        details.append("请重启 Claude 桌面版以应用新的时区或端口")
     installed = os.path.join(GUARD_DIR, project_permissions.PROFILE_NAME)
     if os.path.isfile(installed) and project_permissions.installed_level(installed) != level:
         state_val = "warn"
@@ -2097,6 +2352,7 @@ def collect_checks(cfg):
             "未接管（守护未启动；点「启动守护」才会接管 claude 命令）")
 
     items.append(local_access_check(cfg, state=st))
+    items.append(desktop_client_check())
     return {"ts": int(time.time()), "items": items, "_live_ip": st.get("ip", "")}
 
 
@@ -2107,13 +2363,16 @@ def cmd_checks(cfg, as_json=False, cached=False):
         try:
             obj = _json_object(CHECK_CACHE_PATH)
             expected = {"desktop_sandbox", "ide_sandbox", "updater_sandbox", "egress", "stripe", "telemetry", "cli_takeover"}
-            if obj.get("version") == 4:
+            if obj.get("version") in (4, 5):
                 expected.add("local_access")
-            if (obj.get("version") in (3, 4) and isinstance(obj.get("items"), list) and len(obj["items"]) == len(expected)
+            if obj.get("version") == 5:
+                expected.add("desktop_client")
+            if (obj.get("version") in (3, 4, 5) and isinstance(obj.get("items"), list) and len(obj["items"]) == len(expected)
                     and {i["key"] for i in obj["items"]} == expected
                     and all(i.get("state") in ("ok", "na", "off", "fail", "warn") for i in obj["items"])):
-                obj["items"] = [item for item in obj["items"] if item["key"] != "local_access"]
+                obj["items"] = [item for item in obj["items"] if item["key"] not in ("local_access", "desktop_client")]
                 obj["items"].append(local_access_check(cfg))
+                obj["items"].append(desktop_client_check())
                 data = obj
         except Exception:
             data = None
@@ -2121,7 +2380,7 @@ def cmd_checks(cfg, as_json=False, cached=False):
         try:
             data = collect_checks(cfg)
             live_ip = str(data.pop("_live_ip", "") or "")
-            data["version"] = 4
+            data["version"] = 5
             _ensure_private_dir(GUARD_DIR)
             write_json(CHECK_CACHE_PATH, data, mode=0o600)
         except Exception as e:
@@ -2216,8 +2475,15 @@ def cmd_switch(cfg, node):
     except Exception as e:
         print(f"切换节点失败：{e}", file=sys.stderr)
         return 1
+    followed = try_follow_group_switch(cfg, node) if cfg.get("follow_group_switch", True) is True else None
+    if followed is not None:
+        saved, res = followed
+        print(f"已切换并自动绑定 {saved['group']} → {node}（时区 {res.get('effective_tz', '')}）")
+        return 0
     res = verify(cfg)
     save_state(res)
+    if res.get("ok"):
+        _sync_guard_after_config_change(cfg, guard_running=bool(_launchd_pid(GUARD_LABEL)), state=res)
     print(f"已切换 {cfg['group']} → {node}")
     return 0
 
@@ -2283,6 +2549,11 @@ def _bind_node(cfg, node, do_switch, claude_only):
             save_state(res)
         except OSError as exc:
             log(f"保存换绑核验快照失败：{exc}")
+    try:
+        _sync_guard_after_config_change(changed, guard_running=bool(_launchd_pid(GUARD_LABEL)),
+                                        state=res if res.get("ok") else None)
+    except Exception as exc:
+        log(f"换绑后同步守护配置失败：{exc}")
     reply["ok"] = True
     reply.pop("can_bind_claude_only", None)
     return reply
@@ -3321,9 +3592,10 @@ def _legacy_guard_retired():
         return False
 
 
-def _sync_guard_after_config_change(cfg, *, guard_running=False):
-    """Synchronize guard wrapper config, network rules and managed settings.json after port/TZ changes."""
+def _sync_guard_after_config_change(cfg, *, guard_running=False, state=None):
+    """Synchronize guard wrapper config, network rules and managed settings.json after port/TZ/node changes."""
     synced = {"channel_config": False, "settings": False, "network_rules": False}
+    eff_tz = effective_tz(cfg, state=state)
     guard_cfg = dict(cfg)
     try:
         guard_cfg["_service_ports"] = active_listeners(cfg)
@@ -3347,7 +3619,7 @@ def _sync_guard_after_config_change(cfg, *, guard_running=False):
         except OSError:
             guard_py = existing.get("guard_python") or sys.executable
         data = {
-            "target_timezone": effective_tz(cfg),
+            "target_timezone": eff_tz,
             "listen_host": _validate_loopback_host(cfg.get("listen_host", "127.0.0.1")),
             "listen_port": listen_port(cfg),
             "sandbox_profile": project_permissions.profile_name(cfg),
@@ -3379,10 +3651,11 @@ def _sync_guard_after_config_change(cfg, *, guard_running=False):
             env = {"HTTP_PROXY": http_url, "HTTPS_PROXY": http_url, "ALL_PROXY": socks_url, "NO_PROXY": bypass}
             env.update({k.lower(): v for k, v in env.items()})
             lang = cfg.get("lang") or DEFAULTS["lang"]
-            env.update(DISABLE_TELEMETRY="1", DISABLE_ERROR_REPORTING="1", DISABLE_AUTOUPDATER="1",
+            env.update(CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",
+                       DISABLE_TELEMETRY="1", DISABLE_ERROR_REPORTING="1", DISABLE_AUTOUPDATER="1",
                        DO_NOT_TRACK="1", CLAUDE_CODE_ATTRIBUTION_HEADER="0",
                        CLAUDE_CODE_DISABLE_TERMINAL_TITLE="1",
-                       TZ=effective_tz(cfg), LANG=lang, LC_ALL=lang)
+                       TZ=eff_tz, LANG=lang, LC_ALL=lang)
             apply_guard_settings(settings_path, env, env=True)
             synced["settings"] = True
         except (OSError, ValueError):
@@ -3577,6 +3850,7 @@ def main():
     port_p.add_argument("--json", action="store_true")
     sub.add_parser("profile").add_argument("level", choices=project_permissions.PROFILES)
     sub.add_parser("bridge-policy").add_argument("policy", choices=("allow", "restricted"))
+    sub.add_parser("follow-switch").add_argument("state", choices=("on", "off"))
     browser = sub.add_parser("browser-record")
     browser.add_argument("pid", type=int)
     browser.add_argument("timezone")
@@ -3671,7 +3945,7 @@ def main():
             return 1
     if a.cmd == "port":
         return cmd_port(cfg, randomize=a.randomize, set_port=a.set_port, as_json=a.json)
-    if a.cmd in ("timezone", "profile", "bridge-policy"):
+    if a.cmd in ("timezone", "profile", "bridge-policy", "follow-switch"):
         if a.cmd == "timezone" and a.zone is None and a.mode is None:
             info = resolve_tz(cfg)
             if a.json:
@@ -3679,10 +3953,12 @@ def main():
             else:
                 mode_label = "自动跟随出口" if info["tz_mode"] == "auto" else "手动指定"
                 print(f"当前生效时区：{info['tz']}（{mode_label}，保存时区 {info['saved_tz']}）")
+                if info["ip_tz"]:
+                    print(f"出口 IP 时区：{info['ip_tz']}" + (f"（{info['ip_org']}）" if info["ip_org"] else ""))
                 if info["colo"]:
                     print(f"当前出口地区：{info['colo']} → {info['colo_tz'] or '未映射'}")
                 if info["tz_mismatch"]:
-                    print(f"⚠️ 时区错位提示：手动时区与出口 {info['colo']} 推断时区不一致")
+                    print(f"⚠️ 时区错位提示：手动时区与出口推断时区（{info['inferred_tz']}）不一致")
             return 0
         try:
             _ensure_private_dir(STATE_DIR)
@@ -3693,6 +3969,8 @@ def main():
                     current["sandbox_profile"] = a.level
                 elif a.cmd == "bridge-policy":
                     current["bridge_allow_third_party"] = a.policy == "allow"
+                elif a.cmd == "follow-switch":
+                    current["follow_group_switch"] = a.state == "on"
                 else:
                     zone = a.zone
                     mode = a.mode

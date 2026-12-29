@@ -1,6 +1,19 @@
-# Claude 专属通道 v3.50 交接与验收记录
+# Claude 专属通道 v3.51 交接与验收记录
 
-本机安装包路径为 `outputs/Claude专属通道-v3.50-mihomo.dmg`。Git 忽略 DMG 文件。对外分发的签名、公证和源码条件见下文。
+本机安装包路径为 `outputs/Claude专属通道-v3.51-mihomo.dmg`。Git 忽略 DMG 文件。对外分发的签名、公证和源码条件见下文。
+
+## v3.51 正式版验收（Build 351）
+
+- **交付内容**：
+  - 全部 5 套 Seatbelt 沙盒规则新增 `(sysctl-name-prefix "net.inet.tcp.pcblist")` 与 `(sysctl-name-prefix "net.inet.udp.pcblist")`，阻断沙盒进程直接枚举内核 TCP/UDP 监听端口表；
+  - `cmd_open_desktop` 与守护拉起 `Claude.app` 时通过进程级 `NSArgumentDomain` 参数（`-AppleLocale en_US`、`-AppleLanguages (en-US)`、`--lang=en-US`、`--webrtc-ip-handling-policy=disable_non_proxied_udp`）使 `CFLocaleCopyCurrent()` 与 `TZ` 保持一致；
+  - `verify()` 新增按出口 IP 本地缓存的代理链校验 `ipinfo.io/json` GeoIP 时区查询（失败静默回退 `colo_to_tz(colo)`，绝不误锁通道），`resolve_tz` 按 `ip_tz > colo_tz > saved_tz` 解析；新增 `follow_group_switch`（默认开启，可经 `follow-switch on|off` 或面板开关），在 Clash 策略组切至合规美国家宽节点并通过全量核验无撞旧 IP 时自动跟随绑定并秒级同步 `channel_config.json` 与 `settings.json` 中的 `TZ`（机房、非美或直连节点严格 Fail-Closed 锁死）；
+  - 全部 CLI / 沙盒 / 守护入口显式注入 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`，停用守护及 `repair` 可完整还原；
+  - 在「安全自检」与 `doctor` 新增 `desktop_client` 只读巡检项，检查 `/Applications/Claude.app` 版本及 `app.asar` 头部索引是否含 `umber-finch.bin`。
+- **构建与签名**：本机 ad-hoc 签名 + Hardened Runtime，DMG SHA-256 为 `f01e394b6c1bfc025fd1ef7879b5072b818c433ecfd1c7986fba5825c6b1afcc`。已通过 `codesign --verify --deep --strict`、`claude-pasteboard` 签名校验、`hdiutil verify` 与只读挂载版本号核对（v3.51 / Build 351）。
+- **全量单测与挂载隔离实测**：
+  - 隔离临时目录下 `/usr/bin/python3` 运行 163 项单元测试全部通过（在 v3.50 157 项基础上新增 `tests/test_v351.py` 6 项测试，实测 5 套沙盒 `pcblist*` `EPERM`、CoreFoundation `CFLocaleCopyCurrent()` 对齐、GeoIP 缓存与降级、家宽自动跟随与即时同步、非必要流量开关还原及 `umber-finch.bin` 只读巡检）；
+  - 只读挂载 DMG 隔离实测全部 5 套规则阻断 `pcblist*` 与 `/private/etc/localtime`，空配置原生 `ClaudeChannel --selftest` 返回 1，本地回环模拟控制器下原生 `ClaudeChannel --selftest` 返回 0（全部 9 项：7 `ok` + 1 `off` + 1 `na`）。
 
 ## v3.50 正式版验收（Build 350）
 

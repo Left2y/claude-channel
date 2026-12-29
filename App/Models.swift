@@ -177,8 +177,11 @@ struct ChannelStatus: Decodable {
     var boundNode: String?
     var tz: String?
     var tzMode: String?
+    var tzSource: String?
     var savedTz: String?
     var coloTz: String?
+    var ipTz: String?
+    var ipOrg: String?
     var tzMismatch: Bool?
     var tzValid: Bool?
     var locked: Bool?
@@ -189,7 +192,9 @@ struct ChannelStatus: Decodable {
     var desktopInstalled: Bool?
     var sandboxProfile: String?
     var bridgeAllowThirdParty: Bool?
+    var followGroupSwitch: Bool?
     var browserRestartRequired: Bool?
+    var desktopRestartRequired: Bool?
     var exitHistory: ExitHistorySummary?
     var resetSnapshot: ExitSnapshotStatus?
     var postResetIpCollision: Bool?
@@ -214,6 +219,15 @@ struct ChannelStatus: Decodable {
 
     var isAutoTimezone: Bool {
         (tzMode ?? "auto") == "auto"
+    }
+
+    var clientRestartRequired: Bool {
+        browserRestartRequired == true || desktopRestartRequired == true
+    }
+
+    var inferredTimezone: String {
+        if let ipTz, !ipTz.isEmpty { return ipTz }
+        return coloTz ?? ""
     }
 
     var effectiveListenPort: Int? {
@@ -501,6 +515,7 @@ struct PortChangeResult: Decodable {
 
 let securityCheckTitles: [String: String] = [
     "local_access": "本地访问与通道策略",
+    "desktop_client": "Claude 桌面端组件巡检",
     "desktop_sandbox": "桌面端 Seatbelt 沙盒配置核验",
     "ide_sandbox": "Claude Code / IDE 沙盒规则核验",
     "updater_sandbox": "更新器沙盒配置核验",
@@ -511,7 +526,8 @@ let securityCheckTitles: [String: String] = [
 ]
 
 let securityCheckSubtitles: [String: String] = [
-    "local_access": "核对守护档位、第三方策略、端口、时区对齐与浏览器重启提示",
+    "local_access": "核对守护档位、第三方策略、端口、时区对齐与客户端重启提示",
+    "desktop_client": "只读检查 Claude.app 版本与 app.asar 头部是否含 umber-finch.bin 载荷",
     "desktop_sandbox": "检查本机能否加载用于桌面端的 Seatbelt 规则",
     "ide_sandbox": "检查终端与 IDE 的隔离规则是否生效",
     "updater_sandbox": "检查本机能否加载更新器的 Seatbelt 规则",

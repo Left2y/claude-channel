@@ -20,7 +20,12 @@
   (iokit-property "IOPlatformUUID") (iokit-property "IOPlatformSerialNumber")
   (iokit-property "board-id") (iokit-property "serial-number") (iokit-property "ROM")
   (iokit-property "MLB") (iokit-property "IOMACAddress") (iokit-property "UniqueChipID"))
-(deny sysctl-read (sysctl-name "hw.serialno") (sysctl-name "kern.uuid") (sysctl-name "kern.bootuuid"))
+(deny sysctl-read
+  (sysctl-name "hw.serialno")
+  (sysctl-name "kern.uuid")
+  (sysctl-name "kern.bootuuid")
+  (sysctl-name-prefix "net.inet.tcp.pcblist")
+  (sysctl-name-prefix "net.inet.udp.pcblist"))
 (deny process-exec
   (literal "/sbin/route") (literal "/sbin/ifconfig") (literal "/usr/sbin/ioreg")
   (literal "/usr/sbin/networksetup") (literal "/usr/sbin/system_profiler") (literal "/usr/sbin/scutil")

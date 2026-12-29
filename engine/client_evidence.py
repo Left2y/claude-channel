@@ -285,3 +285,23 @@ def browser_restart_required(core, cfg):
                     and (record['tz'] != current_tz or record['listen_port'] != cfg['listen_port']))
     except (OSError, KeyError, ValueError, TypeError):
         return False
+
+
+def record_desktop(core, pid, timezone, port):
+    """Record a sandboxed Claude Desktop launch observation for TZ/port drift detection."""
+    start = runtime_evidence.process_start(pid)
+    if not start or not core.is_valid_tz(timezone) or not 1024 <= port <= 65535:
+        raise ValueError('无法核实桌面端进程')
+    core.write_json(os.path.join(core.STATE_DIR, 'desktop-launch.json'),
+                    dict(pid=pid, start=start, tz=timezone, listen_port=port))
+
+
+def desktop_restart_required(core, cfg):
+    try:
+        record = core._json_object(os.path.join(core.STATE_DIR, 'desktop-launch.json'))
+        start = record.get('start')
+        current_tz = core.effective_tz(cfg) if hasattr(core, 'effective_tz') else cfg['tz']
+        return bool(start and runtime_evidence.process_start(record['pid']) == start
+                    and (record['tz'] != current_tz or record['listen_port'] != cfg['listen_port']))
+    except (OSError, KeyError, ValueError, TypeError):
+        return False

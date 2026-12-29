@@ -63,6 +63,11 @@ struct NodeBindView: View {
                             .font(.system(size: 11)).foregroundColor(.secondary).lineLimit(1)
                         Text("唯一放行绑定：\(store.nodes?.bound?.isEmpty == false ? store.nodes!.bound! : "未绑定")")
                             .font(.system(size: 11, weight: .medium)).foregroundColor(.primary).lineLimit(1)
+                        Toggle("自动跟随策略组内的合规美国家宽切换（非美/机房仍严格锁死）", isOn: $store.followGroupSwitch)
+                            .toggleStyle(.checkbox)
+                            .font(.system(size: 11))
+                            .disabled(store.isRunning("follow_switch"))
+                            .padding(.top, 2)
                         Button("配置通道…", action: openSetup)
                             .buttonStyle(.link)
                             .padding(.top, 3)
@@ -202,20 +207,25 @@ struct NodeBindView: View {
                             }
                         }
 
-                        if store.status?.tzMismatch == true,
-                           let colo = store.status?.colo, !colo.isEmpty,
-                           let inferred = store.status?.coloTz, !inferred.isEmpty {
-                            Label(
-                                "当前手动时区（\(currentTZ)）与出口 \(colo) 推断时区（\(inferred)）不一致。",
-                                systemImage: "exclamationmark.triangle.fill"
-                            )
-                            .font(.system(size: 11))
-                            .foregroundColor(Brand.orange)
+                        if store.status?.tzMismatch == true {
+                            let colo = store.status?.colo ?? ""
+                            let inferred = store.status?.inferredTimezone ?? ""
+                            if !inferred.isEmpty {
+                                Label(
+                                    "当前手动时区（\(currentTZ)）与出口 \(colo.isEmpty ? "IP" : colo) 推断时区（\(inferred)）不一致。",
+                                    systemImage: "exclamationmark.triangle.fill"
+                                )
+                                .font(.system(size: 11))
+                                .foregroundColor(Brand.orange)
+                            }
                         } else if isAutoTZ, isCurrentTZValid {
                             let colo = store.status?.colo ?? ""
-                            let sourceHint = colo.isEmpty
-                                ? "暂未获取出口地区，当前回退默认时区"
-                                : "已按出口 \(colo) 自动解析"
+                            let source = store.status?.tzSource ?? ""
+                            let sourceHint: String = {
+                                if source == "ip" { return "已按出口 IP GeoIP 自动解析" }
+                                if !colo.isEmpty { return "已按出口 \(colo) 自动解析" }
+                                return "暂未获取出口地区，当前回退默认时区"
+                            }()
                             Text("当前生效时区：\(currentTZ)（\(sourceHint)）")
                                 .font(.system(size: 11))
                                 .foregroundColor(.secondary)

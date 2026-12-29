@@ -66,7 +66,7 @@ else:
 
 ```
 ~/.config/alma/claude-channel/
-  config.json          # group / bound_node / bound_ip / listen_port / upstream / tz / tz_mode / lang / sandbox_profile / bridge_allow_third_party
+  config.json          # group / bound_node / bound_ip / listen_port / upstream / tz / tz_mode / lang / sandbox_profile / bridge_allow_third_party / follow_group_switch
   .controller_secret   # 按 HTTP 控制端点保存密钥，文件 0600、目录 0700
 ~/.local/share/claude-channel/
   status.json          # 原版契约：{unlocked, masked_outbound, updated_at}
@@ -87,15 +87,16 @@ LaunchAgent `app.alma.claude-channel-guard` 使用已探测的 Python 运行守�
 - 状态灯 + 标题「Claude 专属通道」
 - 通道状态：`住宅专线 · 通道可用` / `通道未启动` / `已拦截 · 非住宅出口`
 
-### 八项核验
+### 九项核验
 1. **桌面端沙盒** — 指定用户目录并编译桌面规则 `claude_desktop.sb`，另行报告桌面应用安装状态。
-2. **IDE 沙盒** — 在规则内启动短生命周期探针检查隔离效果。
+2. **IDE 沙盒** — 在规则内启动短生命周期探针检查硬件标识、`net.inet.tcp.pcblist*`、`/private/etc/localtime` 与代理端口隔离效果。
 3. **更新沙盒** — 实际编译 `claude_updater.sb`。
-4. **住宅出口实时核验** — `claude.ai/cdn-cgi/trace` 比对绑定节点
+4. **住宅出口实时核验** — `claude.ai/cdn-cgi/trace` 比对绑定节点，并按 IP 本地缓存经代理链核验的 GeoIP 时区。
 5. **Stripe 收银台链路** — `js.stripe.com/v3/` 经通道可达
 6. **遥测阻断（Sentry / Statsig / Segment）** — 检查 mihomo 规则是否含 6 个遥测域名的 REJECT
 7. **CLI + IDE 已接管** — `claude` 软链指向我们的包装器 + `settings.json` 已注入
-8. **本地访问与通道策略** — 显示档位、第三方访问范围、监听端口与时区模式，报告守护规则不一致、手动时区跨区错位、专属浏览器需重启等状态。
+8. **本地访问与通道策略** — 显示档位、第三方访问范围、家宽跟随模式、监听端口与时区模式，报告守护规则不一致、手动时区跨区错位、专属浏览器/桌面端需重启等状态。
+9. **Claude 桌面端组件巡检** — 只读检查 `/Applications/Claude.app` 版本及 `app.asar` 头部索引是否含 `umber-finch.bin`。
 
 每项：`✓ 正常` / `⚠ 部分` / `✗ 异常` + 一行说明，可点「重新核验」。
 
@@ -105,8 +106,9 @@ LaunchAgent `app.alma.claude-channel-guard` 使用已探测的 Python 运行守�
 - 通道监听状态 + 「启动 / 停止」
 
 ### 时区与监听端口
-- `tz_mode` 支持 `auto`（默认，根据出口 `colo` 自动解析北美及常见地区 IANA 时区，未知时回退保存的 `tz`）与 `manual`（手动指定美东/美中/美山/美西等有效 IANA 时区，与出口 `colo` 跨区不一致时在状态、核验与面板提示）。
-- 五套 Seatbelt 规则均拒绝直接读取 `/private/etc/localtime` 与 `/etc/localtime`，并保留 `/usr/share/zoneinfo` 与 `/private/var/db/timezone` 只读访问；守护向 `~/.claude/settings.json` 与终端导出命令同步注入 `TZ`、`LANG`、`LC_ALL`，停用守护及 `repair` 时完整还原。
+- `tz_mode` 支持 `auto`（默认，优先级为出口 IP GeoIP 缓存时区 > 出口 `colo` 映射时区 > 保存的 `tz`）与 `manual`（手动指定美东/美中/美山/美西等有效 IANA 时区，与出口推断时区跨区不一致时在状态、核验与面板提示）。
+- 五套 Seatbelt 规则均拒绝直接读取 `/private/etc/localtime`、`/etc/localtime` 以及 `net.inet.tcp.pcblist*` / `net.inet.udp.pcblist*` 端口表，并保留 `/usr/share/zoneinfo` 与 `/private/var/db/timezone` 只读访问；守护向 `~/.claude/settings.json` 与终端导出命令同步注入 `TZ`、`LANG`、`LC_ALL`（及 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`），桌面端同步通过进程级 `-AppleLocale` / `-AppleLanguages` 对齐 `CFLocale`，停用守护及 `repair` 时完整还原。
+- 新增 `follow_group_switch`（默认开启）：当 Clash 策略组切至其他合规美国家宽节点且全量核验通过无撞旧 IP 时自动跟随绑定并秒级同步 `channel_config.json` 与 `settings.json` 的 `TZ`；切换至机房/非美/直连节点仍严格 Fail-Closed 锁死。
 - 「同步到 macOS 系统时区」会验证所选标识，经系统管理员授权后调用 `systemsetup -settimezone`。
 - 全新初始化在 `30000–59999` 随机分配空闲且不在保留列表中的回环端口（已有 `config.json` 升级保持原端口）；支持 `port [--randomize | --set <1024-65535>]` 与面板一键随机更换高位端口，自动平滑重启运行中通道桥并同步守护配置与 `settings.json`。
 

@@ -24,7 +24,9 @@
 (deny sysctl-read
   (sysctl-name "kern.uuid")
   (sysctl-name "kern.bootuuid")
-  (sysctl-name "hw.serialno"))
+  (sysctl-name "hw.serialno")
+  (sysctl-name-prefix "net.inet.tcp.pcblist")
+  (sysctl-name-prefix "net.inet.udp.pcblist"))
 
 (deny nvram*)
 

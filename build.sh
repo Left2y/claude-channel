@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 
 APP_NAME="Claude 专属通道"
 BUNDLE_ID="app.alma.claude-channel-1to1"
-VERSION="3.50"
+VERSION="3.51"
 umask 022
 BUILD="build"
 DMG_NAME="Claude专属通道-v${VERSION}-mihomo.dmg"
@@ -68,7 +68,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
-  <key>CFBundleVersion</key><string>350</string>
+  <key>CFBundleVersion</key><string>351</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
   <key>NSHighResolutionCapable</key><true/>

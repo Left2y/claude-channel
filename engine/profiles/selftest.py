@@ -12,6 +12,7 @@
 输出每项一行：BLOCKED（被拦）/ OPEN（放行）。
 """
 
+import ctypes
 import errno
 import os
 import shutil
@@ -110,11 +111,25 @@ def exec_tool(path):
     return f"exit={r.returncode}"
 
 
+def sysctl_probe(name):
+    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    sz = ctypes.c_size_t(0)
+    rc = libc.sysctlbyname(name.encode("ascii"), None, ctypes.byref(sz), None, 0)
+    if rc != 0:
+        err = ctypes.get_errno()
+        if err in (errno.EPERM, errno.EACCES):
+            raise PermissionError(os.strerror(err))
+        raise OSError(err, os.strerror(err))
+    return f"size={sz.value}"
+
+
 # ── 硬件指纹 ──────────────────────────────────────────────
 check("ioreg IOPlatformUUID",
       lambda: need_output(["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"], "IOPlatformUUID"),
       "block")
 check("sysctl kern.uuid", lambda: need_output(["/usr/sbin/sysctl", "-n", "kern.uuid"]), "block")
+check("sysctl tcp.pcblist_n", lambda: sysctl_probe("net.inet.tcp.pcblist_n"), "block")
+check("sysctl tcp.pcblist64", lambda: sysctl_probe("net.inet.tcp.pcblist64"), "block")
 check("nvram -p", lambda: need_output(["/usr/sbin/nvram", "-p"]), "block")
 
 # ── 凭据与通道保护 ─────────────────────────────────────────

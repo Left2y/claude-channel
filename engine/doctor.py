@@ -405,4 +405,6 @@ def report(core, cfg, project):
         sandbox = pool.submit(_sandbox, core, cfg, project)
         profile, sandbox_items = sandbox.result()
         items = [*mihomo.result(), *bridge.result(), *routes.result(), *sandbox_items]
+        if hasattr(core, 'desktop_client_check'):
+            items.append(core.desktop_client_check())
     return dict(ok=True, project=str(project), profile=profile, policy=policy_evidence.rows(core, cfg, project, profile=cfg.get('sandbox_profile', 'strict')), items=items)

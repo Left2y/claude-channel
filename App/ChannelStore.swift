@@ -232,6 +232,12 @@ final class ChannelStore: ObservableObject {
             setBridgePolicy(bridgeAllowThirdParty, previous: oldValue)
         }
     }
+    @Published var followGroupSwitch: Bool = true {
+        didSet {
+            guard !syncingFollowSwitch else { return }
+            setFollowGroupSwitch(followGroupSwitch, previous: oldValue)
+        }
+    }
 
     static let guardDir = NSString(string: "~/.local/share/claude-channel").expandingTildeInPath
     static let pythonMissingMessage = "请通过 Homebrew（brew install python）、python.org 或 Xcode Command Line Tools 安装 Python 3.9 或更新版本，然后点击「重新检测」。"
@@ -242,6 +248,7 @@ final class ChannelStore: ObservableObject {
     private static var searchedPython = false
     private var syncingSandboxSelection = false
     private var syncingBridgePolicy = false
+    private var syncingFollowSwitch = false
 
     static func resolvePython3(recheck: Bool = false) -> String? {
         pythonLock.lock()
@@ -645,6 +652,15 @@ final class ChannelStore: ObservableObject {
                 syncingBridgePolicy = false
             }
         }
+
+        let followSwitch = status.followGroupSwitch ?? true
+        if !isRunning("follow_switch") {
+            if followGroupSwitch != followSwitch {
+                syncingFollowSwitch = true
+                followGroupSwitch = followSwitch
+                syncingFollowSwitch = false
+            }
+        }
     }
 
     func refreshNodes(userInitiated: Bool = false) {
@@ -880,6 +896,41 @@ final class ChannelStore: ObservableObject {
                 self.showToast(
                     .error,
                     "MCP 公网访问策略未更新",
+                    detail: detail.isEmpty ? "命令返回退出码 \(result.code)" : String(detail.prefix(180))
+                )
+                self.refreshStatus()
+            }
+        }
+    }
+
+    private func setFollowGroupSwitch(_ enabled: Bool, previous: Bool) {
+        let actionId = "follow_switch"
+        guard !activeActions.contains(actionId) else {
+            syncingFollowSwitch = true
+            followGroupSwitch = previous
+            syncingFollowSwitch = false
+            return
+        }
+        activeActions.insert(actionId)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = self.call(["follow-switch", enabled ? "on" : "off"])
+            DispatchQueue.main.async {
+                self.activeActions.remove(actionId)
+                if result.code == 0 {
+                    self.markDone(actionId)
+                    self.showToast(.success, enabled
+                        ? "已开启美国家宽切换自动跟随"
+                        : "已切换为严格固定单一绑定节点")
+                    self.refreshStatus()
+                    return
+                }
+                self.syncingFollowSwitch = true
+                self.followGroupSwitch = previous
+                self.syncingFollowSwitch = false
+                let detail = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                self.showToast(
+                    .error,
+                    "节点跟随策略未更新",
                     detail: detail.isEmpty ? "命令返回退出码 \(result.code)" : String(detail.prefix(180))
                 )
                 self.refreshStatus()

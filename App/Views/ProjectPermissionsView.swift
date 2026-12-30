@@ -389,7 +389,7 @@ struct ProjectPermissionsView: View {
             let result = ChannelStore.callSync(args)
             let response = ChannelStore.decodeJSON(result.text, ProjectPermissionsResponse.self, label: "permissions")
             let success = result.code == 0 && response?.ok == true && response?.projects != nil && response?.activePolicy != nil
-            let error = Self.commandError(response?.error, code: result.code)
+            let error = Self.commandError(response?.error, fallback: result.errorText, code: result.code)
             DispatchQueue.main.async { completion(success ? response : nil, error) }
         }
     }
@@ -410,15 +410,17 @@ struct ProjectPermissionsView: View {
                    response.project != nil, response.profile != nil, response.items != nil {
                     report = response
                 } else {
-                    let error = Self.commandError(response?.error, code: result.code)
+                    let error = Self.commandError(response?.error, fallback: result.errorText, code: result.code)
                     diagnosticFeedback = Feedback(text: "无法完成沙盒诊断。\(error)", isError: true)
                 }
             }
         }
     }
 
-    nonisolated private static func commandError(_ message: String?, code: Int32) -> String {
+    nonisolated private static func commandError(_ message: String?, fallback: String = "", code: Int32) -> String {
         if let message, !message.isEmpty { return message }
+        let trimmed = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return String(trimmed.prefix(180)) }
         return code == 0 ? "无法读取命令结果。" : "命令退出码为 \(code)。"
     }
 }

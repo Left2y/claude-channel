@@ -169,7 +169,7 @@
   (literal (string-append (param "HOME_DIR") "/.claude.json"))
   (require-all
     (subpath (param "HOME_DIR"))
-    (regex #"/[.]claude[.]json([.][-A-Za-z0-9_]+)+$"))
+    (regex (string-append "^" (regex-quote (param "HOME_DIR")) "/[.]claude[.]json([-.~][-A-Za-z0-9_.~]*)$")))
   (subpath (string-append (param "HOME_DIR") "/Library/Application Support/orca/claude-profiles"))
   (subpath (string-append (param "HOME_DIR") "/.local/state/claude"))
   (subpath (string-append (param "HOME_DIR") "/.npm/_cacache"))

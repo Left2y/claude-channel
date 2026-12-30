@@ -110,7 +110,7 @@ struct ProtectionEvidenceView: View {
             report = snapshot
         } else {
             report = nil
-            let detail = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let detail = result.errorText
             errorMessage = detail.isEmpty ? "读取诊断失败（退出码 \(result.code)）。" : String(detail.prefix(240))
         }
     }

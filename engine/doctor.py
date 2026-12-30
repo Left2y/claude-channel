@@ -146,7 +146,7 @@ def _route_error(detail):
 
 def _routes(core, cfg):
     try:
-        verified = core.verify(cfg, all_hosts=True)
+        verified = core.verify(cfg, all_hosts=True, persist=False)
     except Exception:
         verified = {}
     checks = {check['host']: check for check in verified.get('checks', ())}

@@ -32,7 +32,7 @@ class V351Tests(unittest.TestCase):
         self.state = self.home / '.local/share/claude-channel'
         self.state.mkdir(parents=True)
         self.config = self.root / 'config.json'
-        stack.enter_context(patch.dict(os.environ, HOME=str(self.home),
+        stack.enter_context(patch.dict(os.environ, HOME=str(self.home), CLAUDE_GUARD_DRYRUN='0',
                                       CLAUDE_CHANNEL_CONFIG=str(self.config), CLAUDE_CHANNEL_STATE=str(self.state)))
         stack.enter_context(patch.multiple(permissions, HOME=self.home, GUARD_DIR=self.state))
         stack.enter_context(patch.multiple(channel, HOME=str(self.home), GUARD_DIR=str(self.state),

@@ -15,7 +15,7 @@ struct ClaudeChannelApp: App {
                 if let error = rep.error { print(error) }
                 exit(r.code == 0 && rep.passed ? 0 : 1)
             }
-            print("checks decode FAILED:\n\(r.text)")
+            print("checks decode FAILED:\n\(r.errorText)")
             exit(2)
         }
     }

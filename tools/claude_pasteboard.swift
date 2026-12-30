@@ -31,6 +31,8 @@ func request(_ args: [String]) -> Request? {
 }
 
 let maxImageBytes = 32 * 1024 * 1024
+let maxImageDimension = 16384
+let maxImagePixels: Int64 = 32 * 1024 * 1024
 
 func png(_ board: NSPasteboard) -> Data? {
     if let data = board.data(forType: .png) {
@@ -38,6 +40,9 @@ func png(_ board: NSPasteboard) -> Data? {
     }
     guard let data = board.data(forType: .tiff), data.count <= maxImageBytes * 2,
           let bitmap = NSBitmapImageRep(data: data),
+          bitmap.pixelsWide > 0, bitmap.pixelsHigh > 0,
+          bitmap.pixelsWide <= maxImageDimension, bitmap.pixelsHigh <= maxImageDimension,
+          Int64(bitmap.pixelsWide) * Int64(bitmap.pixelsHigh) <= maxImagePixels,
           let rendered = bitmap.representation(using: .png, properties: [:]),
           rendered.count <= maxImageBytes else { return nil }
     return rendered

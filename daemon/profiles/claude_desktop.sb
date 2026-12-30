@@ -71,7 +71,7 @@
   (literal (home-path "/.claude.json"))
   (require-all
     (subpath (param "HOME_DIR"))
-    (regex #"/[.]claude[.]json([.][-A-Za-z0-9_]+)+$"))
+    (regex (string-append "^" (regex-quote (param "HOME_DIR")) "/[.]claude[.]json([-.~][-A-Za-z0-9_.~]*)$")))
   (subpath (home-path "/.local/state/claude")))
 ;; Screenshots are readable. The app's native temp directory is already outside HOME.
 (allow file-read*

@@ -1,6 +1,19 @@
-# Claude 专属通道 v3.53 交接与验收记录
+# Claude 专属通道 v3.54 交接与验收记录
 
-本机安装包路径为 `outputs/Claude专属通道-v3.53-mihomo.dmg`。Git 忽略 DMG 文件。对外分发的签名、公证和源码条件见下文。
+本机安装包路径为 `outputs/Claude专属通道-v3.54-mihomo.dmg`。Git 忽略 DMG 文件。对外分发的签名、公证和源码条件见下文。
+
+## v3.54 交叉审计全量收口验收（Build 354）
+
+- **交付内容**：
+  - **`[C-1]` `.claude.json` 锚定 `$HOME` 根目录**：`claude_paranoid.sb` 与 `claude_desktop.sb` 改用 `^(regex-quote (param "HOME_DIR"))/[.]claude[.]json([-.~][-A-Za-z0-9_.~]*)$`，真实 `sandbox-exec` 断言根目录 `.claude.json.tmp.1`/`.lock`/`~` 可写、`~/Library/LaunchAgents/.claude.json.plist` 与 `~/SubDir/.claude.json.tmp` 严格 `EPERM`。
+  - **`[Low-6]` 字节码零写入密封**：`engine/channel.py` 与 `daemon/claude_ip_guard.py` 顶部导入前设置 `sys.dont_write_bytecode = True`，不带 `-B` 调用后 `.app` 内无 `__pycache__`，`codesign --verify --deep --strict` 持续通过。
+  - **`[H-4]` `policy_evidence` 动态端口注入**：只读浅拷贝注入实时 `active_listeners`（离线回退 `channel_config.json` 的 `reserved_ports`），`guard on` 同步注入 `_service_ports`，消除 `guard-network.sb` 35 行误报 `warn`。
+  - **`[H-1 / M-4 / M-5 / Low-2]` HTTP 反走私与全周期连接管控**：`handle_http` 严格 RFC 9110 请求行/头名/CTL/`obs-fold` 校验、封死 `Connection: content-length/transfer-encoding/host` `CL.0` 走私、单条 ASCII 十进制 `Content-Length <= 64 MiB` 规范重写、提前 EOF 中止与 60s 读响应超时；`handle_conn` 全周期持 `writer` 于 `STATE["tunnels"]`、单一 15s `deadline` 覆盖首字节 + `lsof` + 协议握手、严格 `1 <= port <= 65535`。
+  - **`[H-2 / H-3 / H-5 / H-6 / M-2 / M-3 / M-8 / Medium-1..3 / Low-1..3]` 守护与同步强健性**：守护自动跟随提前写锁、静态快照排除 `tz_valid` 并清理残留 `bound_ip`；`transition.json` 25s TTL + `seq` + `op` 枚举 + macOS 启动时间强校验、守护双采样防 TOCTOU 误杀、`try_follow` 避让切换窗口与全量路由校验、`cmd_switch` 校验节点并保留同节点时区线索、`verify_loop` 发布前复核、`cmd_port` 失败完整回滚重启旧端口桥与守护同步；JSONC 支持 BOM / 纯注释 / 重复键清理、`originals/settings.json` `realpath` 键与先写 journal、各恢复流程逐项隔离与回滚；跨进程 `.guard-sync.lock` + 桥单消费者 `latest-wins` 同步 + `profile` 触发同步。
+  - **`[H-7 / M-1 / M-6 / M-7 / M-9 / M-10 / Low-5 / L-1]` SwiftUI TSan 零竞态、只读零落盘与流式巡检**：`ChannelStore` 以 `NSLock` 保护的 `LockedBuffer` + `DispatchSourceRead` 消除 TSan Data Race（`swiftc -sanitize=thread` 实测零告警），`callSetup` 异步写 `stdin`，补全 `settingMutationIds`/`mutationSeq` 与 4 处 `result.errorText`；`claude-pasteboard` 限制 TIFF 解码像素上限（单边 `<= 16384`，总像素 `<= 32M`）；`doctor`/`diag_report` 传 `persist=False`，`mihomo._load_secret` 只读零落盘；`_scan_probe_symbols` 1 MiB + 64B 流式滑窗、`_read_asar_tree` 对齐校验与 `RecursionError` 捕获；`selftest.py` 与 `_CLEAN_IDE_SB_PROBE` 补齐 `HIDIdleTime` 断言。
+- **构建、单测与只读挂载校验**：
+  - 普通模式与 `CLAUDE_GUARD_DRYRUN=1` 两种模式下 **181 项单元测试全部通过**（含 `tests/test_v354.py` 全量回归与真核 Seatbelt 实测）；
+  - 本机 ad-hoc 签名 + Hardened Runtime，DMG SHA-256 为 `beca46592b82222e3da3515783b8b62651adaa6f4d25f7b7889890ec4c7922be`，已通过 `codesign --verify --deep --strict`、不带 `-B` 字节码零写入验签、`claude-pasteboard` 签名与 `PNG OK`、`hdiutil verify` 及只读挂载验证（v3.54 / Build 354、隔离原生 `--selftest` 3 项沙盒全 `ok`）。
 
 ## v3.53 全仓审计收口与 XNU 内核加固验收（Build 353）
 

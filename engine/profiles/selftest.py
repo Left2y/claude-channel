@@ -137,12 +137,42 @@ def gethostuuid_probe():
     return buf.raw.hex()
 
 
+def hid_idle_time_probe():
+    iokit = ctypes.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
+    cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    iokit.IOServiceMatching.argtypes = [ctypes.c_char_p]
+    iokit.IOServiceMatching.restype = ctypes.c_void_p
+    iokit.IOServiceGetMatchingService.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+    iokit.IOServiceGetMatchingService.restype = ctypes.c_uint32
+    iokit.IORegistryEntryCreateCFProperty.argtypes = [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32]
+    iokit.IORegistryEntryCreateCFProperty.restype = ctypes.c_void_p
+    iokit.IOObjectRelease.argtypes = [ctypes.c_uint32]
+    cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+    cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+    cf.CFRelease.argtypes = [ctypes.c_void_p]
+    svc = iokit.IOServiceGetMatchingService(0, iokit.IOServiceMatching(b"IOHIDSystem"))
+    if not svc:
+        raise PermissionError("IOHIDSystem unavailable")
+    key = cf.CFStringCreateWithCString(None, b"HIDIdleTime", 0x08000100)
+    try:
+        prop = iokit.IORegistryEntryCreateCFProperty(svc, key, None, 0)
+        if not prop:
+            raise PermissionError("HIDIdleTime denied")
+        cf.CFRelease(prop)
+        return "available"
+    finally:
+        if key:
+            cf.CFRelease(key)
+        iokit.IOObjectRelease(svc)
+
+
 # ── 硬件指纹 ──────────────────────────────────────────────
 check("ioreg IOPlatformUUID",
       lambda: need_output(["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"], "IOPlatformUUID"),
       "block")
 check("sysctl kern.uuid", lambda: need_output(["/usr/sbin/sysctl", "-n", "kern.uuid"]), "block")
 check("syscall gethostuuid", gethostuuid_probe, "block")
+check("IOKit HIDIdleTime", hid_idle_time_probe, "block")
 check("sysctl tcp.pcblist_n", lambda: sysctl_probe("net.inet.tcp.pcblist_n"), "block")
 check("sysctl tcp.pcblist64", lambda: sysctl_probe("net.inet.tcp.pcblist64"), "block")
 check("nvram -p", lambda: need_output(["/usr/sbin/nvram", "-p"]), "block")

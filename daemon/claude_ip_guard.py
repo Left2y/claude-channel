@@ -4,12 +4,14 @@
 CLAUDE_GUARD_DRYRUN=1 performs read-only checks and prints the decision. HTTP
 controllers requiring a stored credential remain locked during a dry run.
 """
+import sys
+sys.dont_write_bytecode = True
+
 import ctypes
 import json
 import os
 import signal
 import subprocess
-import sys
 from functools import lru_cache
 import time
 from pathlib import Path
@@ -54,7 +56,7 @@ def log(message):
 
 def _static_cfg_snapshot(cfg):
     """Compare only persistent config + listener/screenshot inputs; exclude dynamic effective tz."""
-    snap = {k: v for k, v in cfg.items() if k not in ('tz', 'saved_tz')}
+    snap = {k: v for k, v in cfg.items() if k not in ('tz', 'saved_tz', 'tz_valid')}
     snap['tz'] = cfg.get('saved_tz', core.validate_tz(cfg.get('tz')))
     return snap
 
@@ -237,13 +239,13 @@ def enforce_wrappers(cfg):
     env.update(TZ=tz, LANG=lang, LC_ALL=lang)
     core.apply_guard_settings(str(HOME / '.claude/settings.json'), env, env=True)
     for directory, app in IDE_TARGETS:
-        extensions = HOME / directory / 'extensions'
-        if extensions.is_dir() and any(extensions.glob('anthropic.claude-code-*')):
-            settings = HOME / f'Library/Application Support/{app}/User/settings.json'
-            try:
+        settings = HOME / f'Library/Application Support/{app}/User/settings.json'
+        try:
+            extensions = HOME / directory / 'extensions'
+            if extensions.is_dir() and any(extensions.glob('anthropic.claude-code-*')):
                 core.apply_guard_settings(str(settings), {'claudeCode.claudeProcessWrapper': str(WRAPPER)}, jsonc=True)
-            except (OSError, ValueError) as err:
-                log(f'跳过异常 IDE 配置 {settings}：{err}')
+        except (OSError, ValueError, RecursionError) as err:
+            log(f'跳过异常 IDE 配置 {settings}：{err}')
 
 
 def enforce_sessions(cfg, state):
@@ -309,18 +311,29 @@ def check_route(cfg, state):
                 candidate = core.group_now(cfg, **options)
             except Exception:
                 candidate = ''
-            followed = core.try_follow_group_switch(cfg, candidate, **options) if candidate else None
-            if followed is not None:
-                updated_cfg, result = followed
-                cfg.update(updated_cfg)
-                cfg['saved_tz'] = core.validate_tz(cfg.get('tz'))
-                cfg['tz'] = core.effective_tz(dict(cfg, tz=cfg['saved_tz']), state=result)
-                state.config = _static_cfg_snapshot(cfg)
-                state.effective_tz = cfg['tz']
-                sync_wrapper_config(cfg)
-                enforce_wrappers(cfg)
-                state.last_verify = time.monotonic()
-                return cfg['bound_node']
+            if candidate and candidate != bound:
+                lock('检测到策略组变化，正在重新核验')
+                followed = core.try_follow_group_switch(cfg, candidate, **options)
+                if followed is not None:
+                    updated_cfg, result = followed
+                    had_screenshots = '_screenshots' in cfg
+                    screenshots = cfg.get('_screenshots')
+                    had_service_ports = '_service_ports' in cfg
+                    service_ports = cfg.get('_service_ports')
+                    cfg.clear()
+                    cfg.update(updated_cfg)
+                    if had_screenshots:
+                        cfg['_screenshots'] = screenshots
+                    if had_service_ports:
+                        cfg['_service_ports'] = service_ports
+                    cfg['saved_tz'] = core.validate_tz(cfg.get('tz'))
+                    cfg['tz'] = core.effective_tz(dict(cfg, tz=cfg['saved_tz']), state=result)
+                    state.config = _static_cfg_snapshot(cfg)
+                    state.effective_tz = cfg['tz']
+                    sync_wrapper_config(cfg)
+                    enforce_wrappers(cfg)
+                    state.last_verify = time.monotonic()
+                    return cfg['bound_node']
         raise
     if current != bound:
         raise ValueError('当前节点与绑定节点不匹配')
@@ -346,8 +359,16 @@ def check_route(cfg, state):
     return bound
 
 
+def _read_transition():
+    try:
+        return core.active_transition(with_seq=True)
+    except TypeError:
+        return core.active_transition(), None
+
+
 def enforce_policy(state):
     node = ''
+    trans_before, seq_before = ('', None) if DRY_RUN else _read_transition()
     try:
         cfg = read_cfg()
         static_cfg = _static_cfg_snapshot(cfg)
@@ -382,7 +403,8 @@ def enforce_policy(state):
         reason = str(error) or type(error).__name__
         state.last_verify = state.last_heartbeat = None
         if not DRY_RUN:
-            trans = core.active_transition()
+            trans_after, seq_after = _read_transition()
+            trans = trans_after or trans_before
             lock_reason = f'正在切换通道端口或节点（{trans}）' if trans else reason
             reason = lock_reason
             try:

@@ -104,16 +104,19 @@ def _secret_lock(path):
     except OSError:
         raise ControllerError("无法访问或保护控制器密钥文件，请检查目录权限。") from None
 
-def _read_secret_file(path):
+def _read_secret_file(path, *, readonly=False):
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return {}
+    except OSError:
+        raise ControllerError("无法访问或保护控制器密钥文件，请检查目录权限。") from None
     with os.fdopen(fd, encoding="utf-8") as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
             raise ControllerError("控制器密钥文件类型或归属异常。")
-        os.fchmod(stream.fileno(), 0o600)
+        if not readonly:
+            os.fchmod(stream.fileno(), 0o600)
         try:
             data = json.load(stream)
         except ValueError:
@@ -205,18 +208,34 @@ def _legacy_item(endpoint, *, remove=False):
 
 def _load_secret(endpoint):
     path = _secret_path()
-    with _secret_lock(path) as directory_fd:
-        store = _read_secret_file(path)
+    directory = os.path.dirname(path)
+    if os.path.exists(directory) and os.path.realpath(directory) != directory:
+        raise ControllerError("控制器密钥目录不能重定向到其他位置。")
+    # Read-only fast path: never create directories, lock files, or mutate disk on read.
+    if os.path.lexists(path):
+        store = _read_secret_file(path, readonly=True)
         if endpoint in store:
             entry = store[endpoint]
             secret = entry.get("secret") if isinstance(entry, dict) else entry
             _validate_secret(secret)
             return secret
-        secret = _legacy_item(endpoint)
-        if secret is None:
-            return ""  # Retry on the next lookup if the Keychain was unavailable.
+    secret = _legacy_item(endpoint)
+    if not secret:
+        return ""  # Stay read-only when no legacy secret exists or Keychain is unavailable.
+    if os.environ.get("CLAUDE_GUARD_DRYRUN") == "1":
+        return secret
+    with _secret_lock(path) as directory_fd:
+        store = _read_secret_file(path)
+        if endpoint in store:
+            entry = store[endpoint]
+            existing = entry.get("secret") if isinstance(entry, dict) else entry
+            _validate_secret(existing)
+            return existing
         store[endpoint] = {"secret": secret, "retired": False}
-        _write_secret_file(path, store, directory_fd)
+        try:
+            _write_secret_file(path, store, directory_fd)
+        except OSError:
+            raise ControllerError("无法访问或保护控制器密钥文件，请检查目录权限。") from None
         return secret
 
 

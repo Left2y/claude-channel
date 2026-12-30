@@ -493,7 +493,8 @@ class V353Tests(unittest.TestCase):
 
         # M14: policy_evidence hashes guard-network.sb and warns on tampering.
         ide_profile = self.state_dir / project_permissions.PROFILE_NAME
-        with patch.object(project_permissions, 'GUARD_DIR', self.state_dir):
+        with patch.object(project_permissions, 'GUARD_DIR', self.state_dir), \
+                patch.object(channel, 'active_listeners', return_value=[]):
             ide_profile.write_text(project_permissions.guard_profile_text(ROOT / 'engine/profiles/claude_strict.sb'), encoding='utf-8')
             project_permissions.install_for_guard(cfg=cfg)
             self.assertTrue((self.state_dir / 'guard-network.sb').is_file())

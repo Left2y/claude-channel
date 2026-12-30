@@ -338,8 +338,67 @@ final class ChannelStore: ObservableObject {
     private var needsStatusRefresh = false
     private var mutationSeq: UInt64 = 0
     private static let settingMutationIds: Set<String> = [
+        "setup_save", "toggle_channel", "toggle_guard", "toggle_watch",
+        "refresh_bind_bridge", "clear_reset_snapshot",
         "set_profile", "bridge_policy", "follow_switch", "set_tz", "randomize_port"
     ]
+
+    private final class LockedBuffer: @unchecked Sendable {
+        private let lock = NSLock()
+        private var data = Data()
+        private var abandoned = false
+
+        func append(_ chunk: Data) {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !abandoned else { return }
+            data.append(chunk)
+        }
+
+        func finishAndTake() -> Data {
+            lock.lock()
+            defer { lock.unlock() }
+            abandoned = true
+            return data
+        }
+    }
+
+    private static func startPipeReader(
+        _ pipe: Pipe,
+        into buffer: LockedBuffer,
+        group: DispatchGroup,
+        queue: DispatchQueue
+    ) -> DispatchSourceRead? {
+        let fd = dup(pipe.fileHandleForReading.fileDescriptor)
+        try? pipe.fileHandleForReading.close()
+        guard fd >= 0 else { return nil }
+        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+        group.enter()
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        source.setEventHandler {
+            var tmp = [UInt8](repeating: 0, count: 65536)
+            while true {
+                let n = Darwin.read(fd, &tmp, tmp.count)
+                if n > 0 {
+                    buffer.append(Data(bytes: tmp, count: n))
+                } else if n == 0 {
+                    source.cancel()
+                    return
+                } else {
+                    if errno == EAGAIN || errno == EWOULDBLOCK { return }
+                    if errno == EINTR { continue }
+                    source.cancel()
+                    return
+                }
+            }
+        }
+        source.setCancelHandler {
+            Darwin.close(fd)
+            group.leave()
+        }
+        source.resume()
+        return source
+    }
 
     struct CmdResult {
         let code: Int32
@@ -465,21 +524,20 @@ final class ChannelStore: ObservableObject {
         p.terminationHandler = { _ in done.signal() }
         do { try p.run() } catch {
             p.terminationHandler = nil
+            try? outPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForReading.close()
             return CmdResult(code: -1, text: "", stderr: error.localizedDescription)
         }
-        var outData = Data()
-        var errData = Data()
+        try? outPipe.fileHandleForWriting.close()
+        try? errPipe.fileHandleForWriting.close()
+
+        let outBuf = LockedBuffer()
+        let errBuf = LockedBuffer()
         let ioGroup = DispatchGroup()
-        ioGroup.enter()
-        DispatchQueue.global(qos: .utility).async {
-            outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-            ioGroup.leave()
-        }
-        ioGroup.enter()
-        DispatchQueue.global(qos: .utility).async {
-            errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-            ioGroup.leave()
-        }
+        let ioQueue = DispatchQueue(label: "ClaudeChannel.pipeIO", qos: .utility)
+        let outSource = startPipeReader(outPipe, into: outBuf, group: ioGroup, queue: ioQueue)
+        let errSource = startPipeReader(errPipe, into: errBuf, group: ioGroup, queue: ioQueue)
+
         var timedOut = false
         if done.wait(timeout: .now() + timeout) == .timedOut {
             timedOut = true
@@ -488,8 +546,17 @@ final class ChannelStore: ObservableObject {
                 kill(p.processIdentifier, SIGKILL)
                 _ = done.wait(timeout: .now() + 1.0)
             }
+            p.terminationHandler = nil
+            outSource?.cancel()
+            errSource?.cancel()
         }
-        _ = ioGroup.wait(timeout: .now() + 2.0)
+        if ioGroup.wait(timeout: .now() + (timedOut ? 0.5 : 2.0)) == .timedOut {
+            outSource?.cancel()
+            errSource?.cancel()
+            _ = ioGroup.wait(timeout: .now() + 0.5)
+        }
+        let outData = outBuf.finishAndTake()
+        let errData = errBuf.finishAndTake()
         let outStr = String(data: outData, encoding: .utf8) ?? ""
         let errStr = String(data: errData, encoding: .utf8) ?? ""
         if timedOut {
@@ -525,17 +592,22 @@ final class ChannelStore: ObservableObject {
             let done = DispatchSemaphore(value: 0)
             process.terminationHandler = { _ in done.signal() }
             try process.run()
-            var data = Data()
-            let ioGroup = DispatchGroup()
-            ioGroup.enter()
-            DispatchQueue.global(qos: .utility).async {
-                data = output.fileHandleForReading.readDataToEndOfFile()
-                ioGroup.leave()
+            try? output.fileHandleForWriting.close()
+            if let input {
+                try? input.fileHandleForReading.close()
             }
+
+            let outBuf = LockedBuffer()
+            let ioGroup = DispatchGroup()
+            let ioQueue = DispatchQueue(label: "ClaudeChannel.setupIO", qos: .utility)
+            let outSource = startPipeReader(output, into: outBuf, group: ioGroup, queue: ioQueue)
+
             if let input, let payload {
-                // setup 先读取 JSON 到 EOF，随后才输出结果。凭据只通过这个匿名管道传递。
-                try? input.fileHandleForWriting.write(contentsOf: payload)
-                try? input.fileHandleForWriting.close()
+                // setup 先读取 JSON 到 EOF，随后才输出结果。异步写入避免大载荷阻塞。
+                DispatchQueue.global(qos: .utility).async {
+                    try? input.fileHandleForWriting.write(contentsOf: payload)
+                    try? input.fileHandleForWriting.close()
+                }
             }
             if done.wait(timeout: .now() + timeout) == .timedOut {
                 if process.isRunning { process.terminate() }
@@ -543,15 +615,23 @@ final class ChannelStore: ObservableObject {
                     kill(process.processIdentifier, SIGKILL)
                     _ = done.wait(timeout: .now() + 1.0)
                 }
-                _ = ioGroup.wait(timeout: .now() + 1.0)
+                process.terminationHandler = nil
+                outSource?.cancel()
+                _ = outBuf.finishAndTake()
+                _ = ioGroup.wait(timeout: .now() + 0.5)
                 return SetupResponse(ok: false, error: "配置向导响应超时（>\(Int(timeout))s），请检查代理内核状态后重试。")
             }
-            _ = ioGroup.wait(timeout: .now() + 2.0)
+            if ioGroup.wait(timeout: .now() + 2.0) == .timedOut {
+                outSource?.cancel()
+                _ = ioGroup.wait(timeout: .now() + 0.5)
+            }
+            let data = outBuf.finishAndTake()
             let decoder = JSONDecoder()
             decoder.keyDecodingStrategy = .convertFromSnakeCase
             let response = try decoder.decode(SetupResponse.self, from: data)
             return process.terminationStatus == 0 || !response.ok ? response : fallback
         } catch {
+            process.terminationHandler = nil
             return fallback
         }
     }
@@ -680,7 +760,9 @@ final class ChannelStore: ObservableObject {
     }
 
     private var hasActiveSettingMutation: Bool {
-        !Self.settingMutationIds.isDisjoint(with: activeActions) || isBindingNode
+        !Self.settingMutationIds.isDisjoint(with: activeActions)
+            || isBindingNode
+            || activeActions.contains { $0.hasPrefix("wipe_") }
     }
 
     func refreshStatus() {
@@ -1427,6 +1509,7 @@ final class ChannelStore: ObservableObject {
     func wipe(_ kind: String, permanently: Bool = false) {
         let actionId = "wipe_\(kind)"
         guard !activeActions.contains(actionId) else { return }
+        mutationSeq &+= 1
         activeActions.insert(actionId)
         DispatchQueue.global(qos: .userInitiated).async {
             // 清理前自动记录 48h 出口与当前出口 IP 快照，用于清理后撞旧 IP 防护；快照失败则中止清理
@@ -1435,6 +1518,7 @@ final class ChannelStore: ObservableObject {
                 let detail = snapRes.errorText
                 DispatchQueue.main.async {
                     self.activeActions.remove(actionId)
+                    self.mutationSeq &+= 1
                     self.showToast(
                         .error,
                         "清理前保存出口 IP 快照失败，已中止清理",
@@ -1464,6 +1548,7 @@ final class ChannelStore: ObservableObject {
             }
             DispatchQueue.main.async {
                 self.activeActions.remove(actionId)
+                self.mutationSeq &+= 1
                 self.refreshWipeSizes()
                 self.refreshStatus()
                 let title = kind == "web" ? "网页安全版数据"
@@ -1586,7 +1671,7 @@ final class ChannelStore: ObservableObject {
             guard !isRunning(actionId) else { return }
             activeActions.insert(actionId)
         }
-        let current = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "3.53"
+        let current = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "3.54"
         var args = ["check-update", "--json", "--current", current]
         if force { args.append("--force") }
         DispatchQueue.global(qos: .utility).async {

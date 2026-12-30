@@ -125,7 +125,8 @@ class LocalPolicy(unittest.TestCase):
                                       CLAUDE_CHANNEL_CONFIG=str(self.config), CLAUDE_CHANNEL_STATE=str(self.state)))
         stack.enter_context(patch.multiple(permissions, HOME=self.home, GUARD_DIR=self.state))
         stack.enter_context(patch.multiple(channel, HOME=str(self.home), GUARD_DIR=str(self.state),
-                                           STATE_DIR=str(self.state), CFG_PATH=str(self.config)))
+                                           STATE_DIR=str(self.state), CFG_PATH=str(self.config),
+                                           STATE_PATH=str(self.state / 'state.json')))
 
     def test_isolated_state_ignores_system_launch_agents(self):
         with patch('channel.subprocess.run') as run:

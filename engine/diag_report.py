@@ -143,7 +143,7 @@ def collect_report(core, cfg, *, project=None, profile="paranoid", cached_checks
                     obj["items"] = [item for item in obj["items"] if item.get("key") != "desktop_client"]
                     obj["items"].append(core.desktop_client_check())
                 return obj
-        return core.collect_checks(cfg)
+        return core.collect_checks(cfg, persist=False)
 
     def load_probes():
         return negative_probe.run_probes(timeout=probe_timeout)
@@ -217,7 +217,7 @@ def collect_report(core, cfg, *, project=None, profile="paranoid", cached_checks
         "tz_mismatch": False,
     }
     meta = {
-        "app_version": getattr(core, "APP_VERSION", "3.53"),
+        "app_version": getattr(core, "APP_VERSION", "3.54"),
         "generated_at": datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "ts": now,
         "platform": platform.platform(),
@@ -271,7 +271,7 @@ def render_markdown(report, *, extra_usernames=None):
     meta = report.get("meta") or {}
     errors = report.get("errors") or {}
     lines = [
-        f"# Claude 专属通道 脱敏诊断报告 (v{meta.get('app_version', '3.53')})",
+        f"# Claude 专属通道 脱敏诊断报告 (v{meta.get('app_version', '3.54')})",
         "",
         f"- 生成时间（UTC）：`{meta.get('generated_at', '')}`",
         f"- 系统 / 架构：`{meta.get('platform', '')}` (`{meta.get('machine', '')}`)",

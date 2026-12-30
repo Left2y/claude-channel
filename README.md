@@ -11,19 +11,37 @@
 
 <p align="center">
   <a href="https://github.com/Left2y/claude-channel/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v3.53%20(Build%20353)-059669?style=flat-square" alt="Latest Release v3.53" />
+    <img src="https://img.shields.io/badge/Release-v3.54%20(Build%20354)-059669?style=flat-square" alt="Latest Release v3.54" />
   </a>
   <img src="https://img.shields.io/badge/macOS-13.0%2B%20(Ventura%2B)-111827?style=flat-square&logo=apple" alt="macOS 13.0+" />
   <img src="https://img.shields.io/badge/Arch-Apple%20Silicon%20(arm64)-0F766E?style=flat-square" alt="Apple Silicon arm64" />
   <img src="https://img.shields.io/badge/Python-3.9%2B%20(仅标准库)-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.9+, standard library only" />
   <img src="https://img.shields.io/badge/Core-Clash%20Party%20%7C%20Verge%20Rev%20%7C%20Mihomo-2563EB?style=flat-square" alt="Mihomo Core" />
-  <img src="https://img.shields.io/badge/Tests-172%20Passed-16A34A?style=flat-square" alt="172 Unit Tests" />
+  <img src="https://img.shields.io/badge/Tests-181%20Passed-16A34A?style=flat-square" alt="181 Unit Tests" />
   <img src="https://img.shields.io/badge/License-MIT-yellow?style=flat-square" alt="MIT License" />
 </p>
 
 Claude 专属通道（Mihomo 版）是一个面向 macOS 的本地代理网关与安全面板。它对接**你本机正在运行的 Clash Party、Clash Verge Rev 或独立 Mihomo 核心**，在 `127.0.0.1:10808` 开一条专属通道，只在确认「当前策略组绑定的是你选定的那个住宅节点，并且真实出口确实落在目标地区」时放行流量；一旦节点被切换、规则走错组、核心掉线或出口异常，通道会**立刻关闭已有隧道并拒绝新连接（fail-closed）**。
 
 ---
+
+## v3.54（构建号 354 · 交叉审计全量收口热修）
+
+- **Critical & 签名密封（C-1 / Low-6 / H-4）**：
+  - 将 `claude_paranoid.sb` 与 `claude_desktop.sb` 中 `.claude.json` 临时文件正则严格锚定至 `$HOME` 根目录（`^(regex-quote HOME_DIR)/[.]claude[.]json([-.~][-A-Za-z0-9_.~]*)$`），仅放行根目录原子临时文件（`.claude.json.tmp.1` / `.lock` / `~`），严格拒绝 `~/Library/LaunchAgents/.claude.json.plist` 与子目录越权写入（`EPERM`）；
+  - `engine/channel.py` 与 `daemon/claude_ip_guard.py` 顶部导入前即设 `sys.dont_write_bytecode = True`，防止不带 `-B` 外部调用在 `.app` 包内落盘 `__pycache__` 破坏严格代码签名；
+  - `policy_evidence` 只读浅拷贝注入实时 `active_listeners`（控制器离线时回退 `channel_config.json` 的 `reserved_ports`），且 `guard on` 同步注入 `_service_ports`，彻底消除 `guard-network.sb` 35 行误报 `warn`。
+- **代理桥反走私与全周期连接管控（H-1 / M-4 / M-5 / Low-2）**：
+  - `handle_http` 严格校验 RFC 9110 请求行与头部（拒绝孤立 `\r`/`\n`/`\x00`/控制字符、`obs-fold` 与非法头名），拦截 `Connection: content-length / transfer-encoding / host` 封死 `CL.0` 走私，单条纯 ASCII 十进制 `Content-Length <= 64 MiB` 规范重写，客户端请求体提前 EOF 立即关闭上游不再读响应，上游读响应增加 60s 空闲超时；
+  - `handle_conn` 全周期将 `writer` 纳入 `STATE["tunnels"]`（含 `lsof` 与 `_pre_dial_check`），以单一 15s `deadline` 约束首字节 + `lsof` + 完整协议握手，并校验 `1 <= port <= 65535`。
+- **守护切换防竞态、完整回滚与恢复隔离（H-2 / H-3 / H-5 / H-6 / M-2 / M-3 / M-8 / Medium-1..3 / Low-1..3）**：
+  - 守护自动跟随探测前提前写锁，静态配置快照排除 `tz_valid` 并清理旧非固定 `bound_ip`，杜绝跟随成功后 1.5s 二次误锁；
+  - `transition.json` 放宽至 25s 默认 TTL 并带唯一 `seq`、`op in ("port", "bind")` 与 macOS 进程启动时间强校验；守护 `enforce_policy` 在入口与异常处双采样过渡窗口，横跨窗口只锁流绝不误杀会话；`try_follow_group_switch` 避让手动换绑窗口并复核全量路由配置；`cmd_switch` 校验目标节点一致并在失败时保留同节点时区线索；`verify_loop` 发布 `ok=True` 前复核实时配置与节点；`cmd_port` 失败完整回滚并重启旧端口桥与守护同步；
+  - JSONC 支持 `utf-8-sig` BOM、纯注释文件与重复顶层键清理，`_json_object` 兼容空白文件，`originals/settings.json` 键规范化为 `realpath` 且先写 `journal` 后写目标，空记录支持 legacy 兜底；`_restore_ide_wrappers`、`cmd_repair` 与守护 `enforce_wrappers` 均逐项隔离异常；`guard off` 先清 `lock.flag`/`status.json`/`checks_cache.json` 再报警告，`guard on` 引导失败回滚 `_guard_active=False` 并清残留；
+  - `_sync_guard_after_config_change` 加跨进程 `.guard-sync.lock` 并合并磁盘最新配置；桥异步同步升级为按当前事件循环的单消费者 `latest-wins` 模式（`sync_key` 覆盖 `(node, eff_tz, listen_port, sandbox_profile)`）；`profile` 子命令同步触发守护刷新。
+- **SwiftUI TSan 零竞态、只读零落盘与流式巡检（H-7 / M-1 / M-6 / M-7 / M-9 / M-10 / Low-5 / L-1）**：
+  - `ChannelStore` 采用 `NSLock` 保护的 `LockedBuffer` + `DispatchSourceRead` 封装子进程管道读写与超时清理（通过 `swiftc -sanitize=thread` 零 Data Race 实测），`callSetup` 异步写 `stdin`，扩展 `settingMutationIds`/`mutationSeq` 覆盖全部写操作，补齐 4 处 `result.errorText`；`claude-pasteboard` 增加 TIFF 解码单边 `<= 16384` 与总像素 `<= 32M` 上限；
+  - `doctor` / `diag_report` 默认传 `persist=False`，`mihomo._load_secret` 只读且文件缺失不建目录/锁；`_scan_probe_symbols` 改为 1 MiB + 64B 重叠滑窗流式扫描，`_read_asar_tree` 校验 `h_str_pickle_sz` 对齐并捕获 `RecursionError`；`selftest.py` 与 `_CLEAN_IDE_SB_PROBE` 补齐 `HIDIdleTime` 自检断言。
 
 ## v3.53（构建号 353 · 全仓深度安全审计收口 & XNU 内核加固）
 
@@ -374,8 +392,8 @@ bash build.sh
 
 # 3. 校验签名与镜像
 codesign --verify --deep --strict "build/Claude 专属通道.app"
-hdiutil verify "outputs/Claude专属通道-v3.53-mihomo.dmg"
-shasum -a 256 "outputs/Claude专属通道-v3.53-mihomo.dmg"
+hdiutil verify "outputs/Claude专属通道-v3.54-mihomo.dmg"
+shasum -a 256 "outputs/Claude专属通道-v3.54-mihomo.dmg"
 ```
 
 如需 Developer ID 签名并提交 Apple 公证：
@@ -416,7 +434,7 @@ bash build.sh
 │   ├── bridge_policy.py        # 代理目标分类与本地地址拦截
 │   └── profiles/               # daily / strict / paranoid Seatbelt 规则 + selftest
 ├── daemon/                     # LaunchAgent 守护与 CLI 包装器、Desktop/Updater 规则
-├── tests/                      # 172 项回归测试（unittest）
+├── tests/                      # 181 项回归测试（unittest）
 ├── tools/                      # 图标生成器（makeicon.swift）与本地辅助脚本
 ├── upstream-ref/               # 原版应用参考材料（仅历史对照，不参与构建）
 ├── build.sh                    # 编译、图标、签名/公证、DMG 打包
@@ -428,7 +446,7 @@ bash build.sh
 
 ## 版本与文档
 
-- 最新发布：[v3.53 (Build 353)](https://github.com/Left2y/claude-channel/releases/latest) — DMG、`.app.zip` 和 `SHA256SUMS.txt`
+- 最新发布：[v3.54 (Build 354)](https://github.com/Left2y/claude-channel/releases/latest) — DMG、`.app.zip` 和 `SHA256SUMS.txt`
 - 技术规格：[SPEC.md](./SPEC.md)
 - 逐版本验收记录：[HANDOFF.md](./HANDOFF.md)
 
